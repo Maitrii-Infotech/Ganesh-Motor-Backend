@@ -44,15 +44,25 @@ function expandSheetRange(sheet: XLSX.WorkSheet): void {
 }
 
 
-// Bulk ledger sheets use US-style M/D/YYYY (e.g. "7/30/2026" = July 30) —
+// Bulk ledger text dates are US-style M/D/YYYY (e.g. "7/30/2026" = July 30) —
 // unlike the NACH return files, which are DD/MM/YYYY. Reusing
 // parseDDMMYYYY here silently swapped day/month (and could roll the date
 // years into the future whenever the true day exceeded 12).
+// YYYY-MM-DD is accepted too, since it can't be misread.
+// Real Excel date cells don't come through here as text: see
+// excelCellToLocalDay in bulkLedgerUpload.
+const BULK_LEDGER_DATE_HINT = "use M/D/YYYY (e.g. 8/14/2025) or YYYY-MM-DD";
 function parseMDYYYY(value: unknown): Date | undefined {
   if (value instanceof Date) {
     return isNaN(value.getTime()) ? undefined : value;
   }
   const str = String(value ?? "").trim();
+  const iso = str.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+  if (iso) {
+    const [, y, m, d] = iso.map(Number);
+    const date = new Date(y, m - 1, d);
+    return date.getMonth() === m - 1 && date.getDate() === d ? date : undefined;
+  }
   const match = str.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{2}|\d{4})$/);
   if (!match) return undefined;
   const [, month, day, rawYear] = match;
@@ -61,6 +71,14 @@ function parseMDYYYY(value: unknown): Date | undefined {
   const date = new Date(year, Number(month) - 1, Number(day));
   if (date.getMonth() !== Number(month) - 1) return undefined;
   return isNaN(date.getTime()) ? undefined : date;
+}
+
+// SheetJS (cellDates) can return an Excel date a few seconds off local
+// midnight — in IST, 14 Aug comes back as 13 Aug 23:59:50. Round to the
+// nearest local day so the payment doesn't land on the previous date.
+function excelCellToLocalDay(cell: Date): Date {
+  const roundUp = cell.getHours() >= 12;
+  return new Date(cell.getFullYear(), cell.getMonth(), cell.getDate() + (roundUp ? 1 : 0));
 }
 
 export const createLoan = async (req: Request, res: Response) => {
@@ -692,6 +710,20 @@ export const bulkLedgerUpload = async (req: Request, res: Response) => {
           defval: "",
           blankrows: true,
         });
+        // raw:false renders a real date cell using its display format, so a
+        // cell formatted dd/mm/yyyy arrives as "14/08/2025" and gets misread
+        // as M/D. Use the cell's actual date value instead.
+        const rawRows: any[] = XLSX.utils.sheet_to_json(sheet, {
+          raw: true,
+          defval: "",
+          blankrows: true,
+        });
+        rows.forEach((row, i) => {
+          const cell = rawRows[i]?.date;
+          if (cell instanceof Date && !isNaN(cell.getTime())) {
+            row.date = excelCellToLocalDay(cell);
+          }
+        });
         results.push(...rows);
       }
     } else {
@@ -750,7 +782,15 @@ export const bulkLedgerUpload = async (req: Request, res: Response) => {
         const otherCharges = parseFloat(record.otherCharges || "0");
         const remarks = record.remarks;
         const paymentMode = record.paymentMode?.trim() || "Cash";
-        const date = record.date ? parseMDYYYY(record.date) : undefined;
+        const rawDate = record.date instanceof Date ? record.date : String(record.date ?? "").trim();
+        const date = rawDate ? parseMDYYYY(rawDate) : undefined;
+        // A date that was given but can't be read used to fall back to the
+        // upload time silently. Reject the row instead.
+        if (rawDate && !date) {
+          failureCount++;
+          failures.push(`${caseNo}: invalid date "${rawDate}" — ${BULK_LEDGER_DATE_HINT}`);
+          continue;
+        }
 
         try {
           const result = await loanService.addAmountToLedger(
