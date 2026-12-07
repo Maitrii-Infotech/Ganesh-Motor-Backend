@@ -5,6 +5,7 @@ import { Parser } from "json2csv";
 import { v4 as uuidv4 } from "uuid";
 import Transaction from "../models/Transaction";
 import CaseActivity from "../models/CaseActivity";
+import CaseRemark from "../models/CaseRemark";
 
 // Records a human-readable entry in a case's activity timeline — the
 // "what changed and when" feed shown on the case detail page, distinct
@@ -18,7 +19,33 @@ const logCaseActivity = async (caseNo: string, type: string, message: string) =>
   }
 };
 
+// "MG005/012" -> "EMI #012", so timeline entries name the installment.
+const emiLabel = (schedule: any) => {
+  const no = String(schedule?.voucherId ?? "").split("/")[1];
+  return no ? `EMI #${no}` : "EMI";
+};
+
+// Marks one Due installment Paid out of the loan's ledger balance and logs it.
+// Every ledger-sweep path (payment entry, NACH upload, daily cron, transaction
+// edit/delete re-sweep) goes through here so each EMI settlement shows up on
+// the case timeline. Caller saves the loan.
+const settleEmiFromLedger = async (loan: any, schedule: any, source: string) => {
+  const emi = schedule.emi ?? 0;
+  loan.ledgerBalance = (loan.ledgerBalance ?? 0) - emi;
+  loan.futureUnearnedInterest = Math.max(0, (loan.futureUnearnedInterest ?? 0) - (schedule.interestAmt ?? 0));
+  loan.principalOutstands = Math.max(0, (loan.principalOutstands ?? 0) - (schedule.principalReduction ?? 0));
+  schedule.status = "Paid";
+  schedule.paidAmount = emi;
+  await schedule.save();
+  await logCaseActivity(loan.caseNo, "emi_paid", `${emiLabel(schedule)} (₹${emi}) marked Paid from ledger balance — ${source}`);
+};
+
 export const createLoan = async (loanData: ILoan): Promise<ILoan> => {
+  // Older form builds sent Aadhaar as "aadharNo", which the schema
+  // ("addharNo") silently dropped. Accept either spelling.
+  const legacyAadhaar = (loanData as any).aadharNo;
+  if (!loanData.addharNo && legacyAadhaar) loanData.addharNo = String(legacyAadhaar);
+
   const existing = await Loan.findOne({ caseNo: loanData.caseNo });
   if (existing) {
     throw new Error("Case number already exists");
@@ -130,9 +157,19 @@ export const processUmrnFile = async (
     if (loan) {
       const alreadyExists = !!loan.umrnNo;
 
+      const oldUmrn = loan.umrnNo;
       loan.umrnNo = umrnNo;
       await loan.save();
       updatedCount++;
+      if (oldUmrn !== umrnNo) {
+        await logCaseActivity(
+          loan.caseNo,
+          "umrn_updated",
+          alreadyExists
+            ? `UMRN changed from ${oldUmrn} to ${umrnNo} via UMRN file upload`
+            : `UMRN set to ${umrnNo} via UMRN file upload`
+        );
+      }
 
       if (alreadyExists) {
         replacedCount++;
@@ -252,6 +289,15 @@ interface LoanFilter {
   prefix?: string;
 }
 
+// Case numbers are "<dealer prefix><digits>": MG = Ganesh Motor, MC = Chirag
+// Motor, MGreen = Green Wings. A plain ^MG match would also catch every
+// MGreen case, so a prefix only matches when a digit comes right after it.
+const escapeRegex = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+export const casePrefixQuery = (prefix: string) => ({
+  $regex: `^${escapeRegex(prefix.trim())}\\d`,
+  $options: "i",
+});
+
 export const filterLoans = async (filters: LoanFilter): Promise<ILoan[]> => {
   const query: any = {};
 
@@ -265,8 +311,7 @@ export const filterLoans = async (filters: LoanFilter): Promise<ILoan[]> => {
   }
 
   if (filters.prefix) {
-    // Prefix match: caseNo starting with given prefix (e.g. MG, MC)
-    query.caseNo = { $regex: `^${filters.prefix}`, $options: "i" };
+    query.caseNo = casePrefixQuery(filters.prefix);
   }
 
   return await Loan.find(query);
@@ -303,7 +348,7 @@ export const getLedgerLoans = async (
   }
 
   if (filters.prefix) {
-    query.caseNo = { $regex: `^${filters.prefix}`, $options: "i" };
+    query.caseNo = casePrefixQuery(filters.prefix);
   }
 
   let loans = await Loan.find(query);
@@ -577,7 +622,7 @@ export const generateLoanCSV = async (
 // marking each one Paid once enough balance has landed to cover it. Shared
 // by every payment-entry path (NACH transaction upload, bulk ledger upload)
 // so a payment is reflected in the schedule immediately, not just the ledger.
-const applyLedgerToSchedules = async (caseNo: string) => {
+const applyLedgerToSchedules = async (caseNo: string, source = "payment received") => {
   const today = new Date();
   today.setHours(23, 59, 59, 999);
   const dueSchedules = await LoanSchedule.find({
@@ -590,16 +635,8 @@ const applyLedgerToSchedules = async (caseNo: string) => {
   if (!loan) return;
 
   for (const schedule of dueSchedules) {
-    const emi = schedule.emi ?? 0;
-    if ((loan.ledgerBalance ?? 0) < emi) break;
-    const interest = schedule.interestAmt ?? 0;
-    const principal = schedule.principalReduction ?? 0;
-    loan.ledgerBalance = (loan.ledgerBalance ?? 0) - emi;
-    loan.futureUnearnedInterest = Math.max(0, (loan.futureUnearnedInterest ?? 0) - interest);
-    loan.principalOutstands = Math.max(0, (loan.principalOutstands ?? 0) - principal);
-    schedule.status = "Paid";
-    schedule.paidAmount = emi;
-    await schedule.save();
+    if ((loan.ledgerBalance ?? 0) < (schedule.emi ?? 0)) break;
+    await settleEmiFromLedger(loan, schedule, source);
   }
   await loan.save();
 };
@@ -662,7 +699,10 @@ export const processTransactionData = async (rows: any[]) => {
       await loan.save();
 
       if (Status === "Completed") {
-        await applyLedgerToSchedules(caseNo);
+        await logCaseActivity(caseNo, "nach_payment", `NACH payment of ₹${amount} received (value date ${valueDate || "—"})`);
+        await applyLedgerToSchedules(caseNo, "NACH payment");
+      } else {
+        await logCaseActivity(caseNo, "nach_failed", `NACH debit of ₹${amount} not completed — status "${Status ?? "unknown"}" (value date ${valueDate || "—"})`);
       }
     }
   }
@@ -704,18 +744,8 @@ export const processDueInstallments = async (): Promise<{ processed: number; ski
       continue;
     }
 
-    const interestToDeduct = schedule.interestAmt ?? 0;
-    const principalToDeduct = schedule.principalReduction ?? 0;
-
-    loan.futureUnearnedInterest = Math.max(0, (loan.futureUnearnedInterest ?? 0) - interestToDeduct);
-    loan.principalOutstands = Math.max(0, (loan.principalOutstands ?? 0) - principalToDeduct);
-    loan.ledgerBalance = (loan.ledgerBalance ?? 0) - totalEMI;
-
-    schedule.status = "Paid";
-    schedule.paidAmount = totalEMI;
-
+    await settleEmiFromLedger(loan, schedule, "daily auto-settlement");
     await loan.save();
-    await schedule.save();
     processed++;
   }
 
@@ -752,11 +782,14 @@ export const addAmountToLedger = async (
   loan.transactions.push(transaction._id as mongoose.Types.ObjectId);
   await loan.save();
 
+  // Log the payment before sweeping it into EMIs, so the timeline reads
+  // "payment added" followed by the EMIs it settled.
+  await logCaseActivity(caseNo, "payment_added", `Payment of ₹${amount} added via ${paymentMode}${remarks ? ` — ${remarks}` : ""}`);
+
   // Process due installments for this case immediately after payment
-  await applyLedgerToSchedules(caseNo);
+  await applyLedgerToSchedules(caseNo, `${paymentMode} payment`);
   const updatedLoan = await Loan.findOne({ caseNo });
 
-  await logCaseActivity(caseNo, "payment_added", `Payment of ₹${amount} added via ${paymentMode}${remarks ? ` — ${remarks}` : ""}`);
 
   return { success: true, ledgerBalance: updatedLoan?.ledgerBalance ?? loan.ledgerBalance };
 };
@@ -829,13 +862,13 @@ export const transferLedgerBalance = async (
   outTxn.linkedTransactionId = inTxn._id as mongoose.Types.ObjectId;
   await outTxn.save();
 
-  await applyLedgerToSchedules(toCaseNo);
+  await logCaseActivity(fromCaseNo, "ledger_transfer_out", `₹${amount} settled out to case ${toCaseNo}${remarks ? ` — ${remarks}` : ""}`);
+  await logCaseActivity(toCaseNo, "ledger_transfer_in", `₹${amount} settled in from case ${fromCaseNo}${remarks ? ` — ${remarks}` : ""}`);
+
+  await applyLedgerToSchedules(toCaseNo, `ledger transfer from ${fromCaseNo}`);
 
   const updatedFromLoan = await Loan.findOne({ caseNo: fromCaseNo });
   const updatedToLoan = await Loan.findOne({ caseNo: toCaseNo });
-
-  await logCaseActivity(fromCaseNo, "ledger_transfer_out", `₹${amount} settled out to case ${toCaseNo}${remarks ? ` — ${remarks}` : ""}`);
-  await logCaseActivity(toCaseNo, "ledger_transfer_in", `₹${amount} settled in from case ${fromCaseNo}${remarks ? ` — ${remarks}` : ""}`);
 
   return {
     success: true,
@@ -863,6 +896,7 @@ const rollbackEmis = async (loan: any, amountToRollback: number) => {
       schedule.paidAmount = 0;
       remainingRollback -= emi;
       await schedule.save();
+      await logCaseActivity(loan.caseNo, "emi_reverted", `${emiLabel(schedule)} (₹${emi}) reverted from Paid to Due — amount returned to ledger`);
     }
   }
 
@@ -897,6 +931,7 @@ const applyCronForLoan = async (loan: any) => {
 
     await loan.save();
     await schedule.save();
+    await logCaseActivity(loan.caseNo, "emi_paid", `${emiLabel(schedule)} (₹${totalEMI}) marked Paid from ledger balance — re-applied after transaction edit`);
   }
 };
 
@@ -949,7 +984,7 @@ export const deleteTransaction = async (transactionId: string): Promise<{ succes
   await Transaction.findByIdAndDelete(transactionId);
 
   if (linkedCaseNoToResweep) {
-    await applyLedgerToSchedules(linkedCaseNoToResweep);
+    await applyLedgerToSchedules(linkedCaseNoToResweep, "re-applied after transfer delete");
   }
 
   if (linkedCaseNoLogged) {
@@ -960,25 +995,8 @@ export const deleteTransaction = async (transactionId: string): Promise<{ succes
   }
 
   // Re-process remaining Due installments with current ledger balance
-  const caseNo = transaction.caseNo;
-  if (caseNo) {
-    const today = new Date();
-    today.setHours(23, 59, 59, 999);
-    const updatedLoan = await Loan.findOne({ caseNo });
-    const dueSchedules = await LoanSchedule.find({ caseNo, status: "Due", voucherDate: { $lte: today } }).sort({ voucherDate: 1 });
-    if (updatedLoan) {
-      for (const schedule of dueSchedules) {
-        const emi = schedule.emi ?? 0;
-        if ((updatedLoan.ledgerBalance ?? 0) < emi) break;
-        updatedLoan.ledgerBalance = (updatedLoan.ledgerBalance ?? 0) - emi;
-        updatedLoan.futureUnearnedInterest = Math.max(0, (updatedLoan.futureUnearnedInterest ?? 0) - (schedule.interestAmt ?? 0));
-        updatedLoan.principalOutstands = Math.max(0, (updatedLoan.principalOutstands ?? 0) - (schedule.principalReduction ?? 0));
-        schedule.status = "Paid";
-        schedule.paidAmount = emi;
-        await schedule.save();
-      }
-      await updatedLoan.save();
-    }
+  if (transaction.caseNo) {
+    await applyLedgerToSchedules(transaction.caseNo, "re-applied after transaction delete");
   }
 
   return { success: true };
@@ -1156,6 +1174,13 @@ export const editTransaction = async (
   loan.ledgerBalance = (loan.ledgerBalance || 0) - (transaction.amount || 0);
   await rollbackEmis(loan, transaction.amount || 0);
 
+  const before = {
+    otherCharges: transaction.otherCharges ?? 0,
+    paymentMode: transaction.paymentMode ?? "",
+    remarks: transaction.remarks ?? "",
+    date: transaction.date ? new Date(transaction.date).toISOString().slice(0, 10) : "",
+  };
+
   // Update transaction
   if (updates.amount !== undefined) transaction.amount = updates.amount;
   if (updates.otherCharges !== undefined) transaction.otherCharges = updates.otherCharges;
@@ -1191,10 +1216,175 @@ export const editTransaction = async (
     await logCaseActivity(transaction.caseNo as string, "transfer_edited", `Ledger transfer with case ${linkedTxn.caseNo} changed: ₹${Math.abs(oldAmount)} → ₹${Math.abs(newAmount)}`);
     await logCaseActivity(linkedTxn.caseNo as string, "transfer_edited", `Ledger transfer with case ${transaction.caseNo} changed: ₹${Math.abs(oldAmount)} → ₹${Math.abs(newAmount)}`);
   } else {
-    await logCaseActivity(transaction.caseNo as string, "transaction_edited", `Transaction edited: ₹${oldAmount} → ₹${transaction.amount}`);
+    const after = {
+      otherCharges: transaction.otherCharges ?? 0,
+      paymentMode: transaction.paymentMode ?? "",
+      remarks: transaction.remarks ?? "",
+      date: transaction.date ? new Date(transaction.date).toISOString().slice(0, 10) : "",
+    };
+    const changes: string[] = [];
+    if (oldAmount !== (transaction.amount || 0)) changes.push(`amount ₹${oldAmount} → ₹${transaction.amount}`);
+    if (before.otherCharges !== after.otherCharges) changes.push(`other charges ₹${before.otherCharges} → ₹${after.otherCharges}`);
+    if (before.paymentMode !== after.paymentMode) changes.push(`mode ${before.paymentMode || "—"} → ${after.paymentMode || "—"}`);
+    if (before.date !== after.date) changes.push(`date ${before.date || "—"} → ${after.date || "—"}`);
+    if (before.remarks !== after.remarks) changes.push(`remarks "${before.remarks}" → "${after.remarks}"`);
+    await logCaseActivity(
+      transaction.caseNo as string,
+      "transaction_edited",
+      `Transaction edited: ${changes.length ? changes.join("; ") : "no field changed"}`
+    );
   }
 
   return { success: true, ledgerBalance: loan.ledgerBalance };
+};
+
+// Fields a user may edit on an existing case. Loan terms (amount, tenure,
+// interest, start/EMI dates) are deliberately excluded: changing them would
+// have to regenerate the EMI schedule, including installments already Paid.
+const EDITABLE_FIELDS: { key: string; label: string; sensitive?: boolean }[] = [
+  { key: "name", label: "Name" },
+  { key: "address", label: "Address" },
+  { key: "contactNo", label: "Contact No" },
+  { key: "umrnNo", label: "UMRN" },
+  { key: "CHASSISNO", label: "Chassis No" },
+  { key: "ENGINENO", label: "Engine No" },
+  { key: "bankName", label: "Bank Name" },
+  { key: "bankaccountnumber", label: "Bank Account No", sensitive: true },
+  { key: "ifcecode", label: "IFSC" },
+  { key: "accountype", label: "Account Type" },
+  { key: "bankbranch", label: "Bank Branch" },
+  { key: "addharNo", label: "Aadhaar No", sensitive: true },
+  { key: "panNo", label: "PAN No", sensitive: true },
+  { key: "voterId", label: "Voter ID", sensitive: true },
+  { key: "rationCardNo", label: "Ration Card No", sensitive: true },
+  { key: "vehicleCategory", label: "Vehicle Category" },
+  { key: "vehicleMake", label: "Make" },
+  { key: "vehicleModel", label: "Model" },
+  { key: "yearOfMake", label: "Year of Make" },
+  { key: "billValue", label: "Bill Value" },
+  { key: "purpose", label: "Purpose" },
+  { key: "rcNo", label: "RC/Vehicle No" },
+];
+
+// Stored as numbers; everything else in EDITABLE_FIELDS is a string.
+const NUMERIC_FIELDS = new Set(["yearOfMake", "billValue"]);
+
+// Case numbers are "<letters><digits>" (MG0012, MC0190, MGreen0001).
+const CASE_NO_PATTERN = /^[A-Za-z]+\d+$/;
+
+// The timeline is visible to every user, so Aadhaar/PAN/account numbers only
+// show their last 4 characters there.
+const maskValue = (v: string) => (v.length <= 4 ? "****" : `****${v.slice(-4)}`);
+
+const normalizeField = (key: string, value: any): any => {
+  if (key === "contactNo") {
+    const list = Array.isArray(value) ? value : String(value ?? "").split(/[,\s/]+/);
+    return list
+      .map((n: any) => String(n).replace(/[^0-9]/g, ""))
+      .filter((n: string) => n.length > 0)
+      .map(Number);
+  }
+  // "1,50,000" -> "150000", so it compares equal to the stored number.
+  if (NUMERIC_FIELDS.has(key)) return String(value ?? "").replace(/[,\s]/g, "");
+  if (key === "rcNo") return String(value ?? "").replace(/\s+/g, "").toUpperCase();
+  return String(value ?? "").trim();
+};
+
+const displayField = (key: string, value: any, sensitive?: boolean): string => {
+  if (key === "contactNo") return (value as number[]).length ? (value as number[]).join(", ") : "—";
+  const s = String(value ?? "");
+  if (!s) return "—";
+  return sensitive ? maskValue(s) : s;
+};
+
+export const updateLoanDetails = async (
+  caseNo: string,
+  updates: Record<string, any>,
+  reason?: string
+): Promise<{ success: boolean; message?: string; loan?: ILoan; caseNo?: string; changes?: string[] }> => {
+  const loan: any = await Loan.findOne({ caseNo });
+  if (!loan) return { success: false, message: `Case ${caseNo} not found.` };
+
+  const changes: string[] = [];
+
+  for (const field of EDITABLE_FIELDS) {
+    if (!(field.key in updates)) continue;
+    const next = normalizeField(field.key, updates[field.key]);
+    const prev = normalizeField(field.key, loan[field.key]);
+    if (JSON.stringify(prev) === JSON.stringify(next)) continue;
+    if (field.key === "name" && !next) return { success: false, message: "Name cannot be empty." };
+    if (field.key === "address" && !next) return { success: false, message: "Address cannot be empty." };
+    if (field.key === "contactNo" && (next as number[]).length === 0) {
+      return { success: false, message: "At least one contact number is required." };
+    }
+    if (NUMERIC_FIELDS.has(field.key) && next && !/^\d+(\.\d+)?$/.test(next as string)) {
+      return { success: false, message: `${field.label} must be a number.` };
+    }
+    changes.push(
+      `${field.label}: ${displayField(field.key, prev, field.sensitive)} → ${displayField(field.key, next, field.sensitive)}`
+    );
+    loan[field.key] = NUMERIC_FIELDS.has(field.key) ? (next ? Number(next) : undefined) : next;
+  }
+
+  // Case number rename: it is the key every other collection joins on, so it
+  // has to be rewritten on the schedule, transactions, remarks and timeline too.
+  const oldCaseNo: string = loan.caseNo;
+  let newCaseNo = oldCaseNo;
+  if (updates.caseNo !== undefined) {
+    const requested = String(updates.caseNo).trim();
+    if (requested !== oldCaseNo) {
+      if (!CASE_NO_PATTERN.test(requested)) {
+        return { success: false, message: "Case No must be letters followed by digits, e.g. MG00517." };
+      }
+      if (await Loan.exists({ caseNo: requested })) {
+        return { success: false, message: `Case No ${requested} already exists.` };
+      }
+      newCaseNo = requested;
+    }
+  }
+
+  if (changes.length === 0 && newCaseNo === oldCaseNo) {
+    return { success: false, message: "Nothing changed." };
+  }
+
+  loan.caseNo = newCaseNo;
+  await loan.save();
+
+  if (newCaseNo !== oldCaseNo) {
+    // voucherIds are "<caseNo>/<emiNo>"; keep the EMI number, swap the case part.
+    const schedules = await LoanSchedule.find({ caseNo: oldCaseNo });
+    for (const s of schedules) {
+      const emiNo = String(s.voucherId ?? "").split("/")[1];
+      s.caseNo = newCaseNo;
+      if (emiNo) s.voucherId = `${newCaseNo}/${emiNo}`;
+      await s.save();
+    }
+    // Transaction_Reference is left as-is: it is the reference the bank sent
+    // in the NACH file, kept as the original record of that payment.
+    await Transaction.updateMany({ caseNo: oldCaseNo }, { $set: { caseNo: newCaseNo } });
+    await Transaction.updateMany({ linkedCaseNo: oldCaseNo }, { $set: { linkedCaseNo: newCaseNo } });
+    await CaseRemark.updateMany({ caseNo: oldCaseNo }, { $set: { caseNo: newCaseNo } });
+    await CaseActivity.updateMany({ caseNo: oldCaseNo }, { $set: { caseNo: newCaseNo } });
+    await logCaseActivity(
+      newCaseNo,
+      "case_no_changed",
+      `Case No changed from ${oldCaseNo} to ${newCaseNo}${reason ? ` — ${reason}` : ""}`
+    );
+  }
+
+  if (changes.length) {
+    await logCaseActivity(
+      newCaseNo,
+      "case_edited",
+      `Case details edited — ${changes.join("; ")}${reason ? ` — Reason: ${reason}` : ""}`
+    );
+  }
+
+  if (newCaseNo !== oldCaseNo) {
+    changes.unshift(`Case No: ${oldCaseNo} → ${newCaseNo}`);
+  }
+
+  return { success: true, loan, caseNo: newCaseNo, changes };
 };
 
 
