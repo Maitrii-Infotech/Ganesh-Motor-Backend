@@ -4,6 +4,7 @@ import loanRoutes from "./routes/loanRoutes";
 import userloginroutes from "./routes/userRoutes"
 import verifyRoutes from "./routes/verifyRoutes"
 import cors from "cors";
+import { requireAuth } from "./middlewares/requireAuth";
 const app = express();
 // Middleware
 app.use(express.json());
@@ -22,6 +23,10 @@ app.use(cors({
 app.get("/", (req, res) => {
   res.send("Backend is running! 🚀");
 });
+
+// Every /api route needs a login token except POST /api/auth/login.
+// Runs before the DB step so anonymous requests never reach the database.
+app.use("/api", requireAuth);
 
 // Ensure DB connected before every API request
 app.use("/api", async (_req: any, res: any, next: any) => {
