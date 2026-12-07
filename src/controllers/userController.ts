@@ -1,6 +1,7 @@
 import { Request, Response } from "express";
 import jwt from "jsonwebtoken";
 import { User } from "../models/userModel";
+import { getJwtSecret } from "../config/jwt";
 
 // There is deliberately no public sign-up endpoint: anyone who can create an
 // account can read every loan. Create users on the server with
@@ -26,7 +27,7 @@ export const loginUser = async (req: Request, res: Response) => {
     // Generate JWT token
     const token = jwt.sign(
       { userId: user._id, email: user.email },
-      process.env.JWT_SECRET || 'fallback_secret',
+      getJwtSecret(),
       { expiresIn: '7d' }
     );
 
@@ -55,7 +56,7 @@ export const verifyPassword = async (req: Request, res: Response) => {
 
     let decoded: any;
     try {
-      decoded = jwt.verify(token, process.env.JWT_SECRET || 'fallback_secret');
+      decoded = jwt.verify(token, getJwtSecret());
     } catch (jwtError) {
       res.status(401).json({ message: "Session expired. Please log in again." });return
     }
@@ -93,7 +94,7 @@ export const changePassword = async (req: Request, res: Response) => {
 
     let decoded: any;
     try {
-      decoded = jwt.verify(token, process.env.JWT_SECRET || "fallback_secret");
+      decoded = jwt.verify(token, getJwtSecret());
     } catch (jwtError) {
       res.status(401).json({ message: "Session expired. Please log in again." });
       return;
