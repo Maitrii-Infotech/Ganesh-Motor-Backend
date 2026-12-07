@@ -24,6 +24,15 @@ export interface ILoan extends Document {
   bankbranch: String;
   addharNo:string;
   panNo:string;
+  voterId?: string;
+  rationCardNo?: string;
+  vehicleCategory?: string;
+  vehicleMake?: string;
+  vehicleModel?: string;
+  yearOfMake?: number;
+  billValue?: number;
+  purpose?: string;
+  rcNo?: string;
   transactions?: mongoose.Types.ObjectId[];
   status: "active" | "foreclosed";
   foreclosureDate?: Date;
@@ -57,6 +66,18 @@ const loanSchema: Schema = new Schema({
   bankbranch: { type: String },
   addharNo: { type: String },
   panNo: { type: String },
+  voterId: { type: String },
+  rationCardNo: { type: String },
+  // Vehicle details, all optional. Category is free text rather than an enum
+  // so a bulk-upload typo can't block a whole case from saving; the form and
+  // edit dialog offer the fixed list.
+  vehicleCategory: { type: String },
+  vehicleMake: { type: String },
+  vehicleModel: { type: String },
+  yearOfMake: { type: Number },
+  billValue: { type: Number },
+  purpose: { type: String },
+  rcNo: { type: String },
   status: { type: String, enum: ["active", "foreclosed"], default: "active" },
   foreclosureDate: { type: Date },
   foreclosureAmount: { type: Number },

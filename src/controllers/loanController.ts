@@ -8,6 +8,11 @@ import {
   sendSuccessResponse,
   STATUS_CODES,
 } from "../helper";
+import {
+  buildInstallmentLedger,
+  generateMasterExport,
+  resolveCasePrefix,
+} from "../services/masterExportService";
 import XLSX from "xlsx";
 import Transaction from "../models/Transaction";
 import CaseRemark from "../models/CaseRemark";
@@ -38,23 +43,6 @@ function expandSheetRange(sheet: XLSX.WorkSheet): void {
   sheet["!ref"] = XLSX.utils.encode_range(range);
 }
 
-function parseDDMMYYYY(value: unknown): Date | undefined {
-  if (value instanceof Date) {
-    return isNaN(value.getTime()) ? undefined : value;
-  }
-  const str = String(value ?? "").trim();
-  const match = str.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{2}|\d{4})$/);
-  if (!match) return undefined;
-  const [, day, month, rawYear] = match;
-  const year =
-    rawYear.length === 2 ? 2000 + Number(rawYear) : Number(rawYear);
-  const date = new Date(year, Number(month) - 1, Number(day));
-  // new Date() silently rolls an out-of-range month/day into later months/
-  // years instead of failing (e.g. month 30 becomes +2 years, month 6) —
-  // reject that instead of returning a nonsense date.
-  if (date.getMonth() !== Number(month) - 1) return undefined;
-  return isNaN(date.getTime()) ? undefined : date;
-}
 
 // Bulk ledger sheets use US-style M/D/YYYY (e.g. "7/30/2026" = July 30) —
 // unlike the NACH return files, which are DD/MM/YYYY. Reusing
@@ -103,8 +91,114 @@ const parseContactNumbers = (raw: string): string[] => {
   return numbers;
 };
 
-function parseRowToLoan(row: any, failed: any[]) {
+// Header lookup that ignores case, spaces and punctuation, so "Voter ID",
+// "voterId" and "VOTER_ID" all match.
+const normalizeHeader = (k: string) => k.toLowerCase().replace(/[^a-z0-9]/g, "");
+const pickColumn = (row: any, aliases: readonly string[]): any => {
+  if (!row) return undefined;
+  for (const key of Object.keys(row)) {
+    if (aliases.includes(normalizeHeader(key))) return row[key];
+  }
+  return undefined;
+};
+
+// Optional ID columns. Patterns are the same rules as the Register New Loan
+// form. Sensitive values are not echoed back in the failed-rows list.
+const ID_COLUMNS = [
+  {
+    field: "addharNo",
+    label: "Aadhaar No",
+    aliases: ["aadhaar", "aadhar", "addhar", "aadhaarno", "aadharno", "addharno", "aadhaarnumber",
+      "aadharnumber", "aadhaarcard", "aadharcard", "aadhaarcardno", "aadharcardno", "uid", "uidno"],
+    // People write it as "1234 5678 9012" or "1234-5678-9012".
+    clean: (v: string) => v.replace(/[-.]/g, ""),
+    pattern: /^\d{12}$/,
+    rule: "must be 12 digits",
+    sensitive: true,
+  },
+  {
+    field: "panNo",
+    label: "PAN No",
+    aliases: ["pan", "panno", "pannumber", "pancard", "pancardno"],
+    clean: (v: string) => v,
+    pattern: /^[A-Z]{5}[0-9]{4}[A-Z]$/,
+    rule: "format must be ABCDE1234F",
+    sensitive: true,
+  },
+  {
+    field: "voterId",
+    label: "Voter ID",
+    aliases: ["voterid", "voteridno", "voteridnumber", "epic", "epicno", "voterno"],
+    clean: (v: string) => v,
+    pattern: /^[A-Z0-9/]{6,20}$/,
+    rule: "6-20 letters/digits",
+    sensitive: false,
+  },
+  {
+    field: "rationCardNo",
+    label: "Ration Card No",
+    aliases: ["rationcardno", "rationcard", "rationcardnumber", "rationno", "rationid"],
+    clean: (v: string) => v,
+    pattern: /^[A-Z0-9/-]{4,20}$/,
+    rule: "4-20 letters/digits",
+    sensitive: false,
+  },
+] as const;
+
+// Excel shows a long all-digit ID (e.g. a 12-digit Aadhaar) in General
+// format as "1.23457E+11", and that display text is what a raw:false read
+// returns. Prefer the underlying numeric cell value when there is one.
+const readIdColumn = (row: any, rawRow: any, aliases: readonly string[]): string => {
+  const raw = pickColumn(rawRow, aliases);
+  const value = typeof raw === "number" && Number.isInteger(raw) ? raw : pickColumn(row, aliases);
+  return String(value ?? "").replace(/\s+/g, "").toUpperCase();
+};
+
+// Optional vehicle columns. Empty cells are skipped.
+const VEHICLE_TEXT_COLUMNS = [
+  { field: "vehicleCategory", aliases: ["vehiclecategory", "category", "vehicletype"] },
+  { field: "vehicleMake", aliases: ["vehiclemake", "make"] },
+  { field: "vehicleModel", aliases: ["vehiclemodel", "model"] },
+  { field: "purpose", aliases: ["purpose", "loanpurpose"] },
+  { field: "rcNo", aliases: ["rcno", "rcnumber", "rc", "vehicleno", "vehiclenumber", "rcvehicleno", "registrationno"] },
+] as const;
+const VEHICLE_NUMBER_COLUMNS = [
+  { field: "yearOfMake", label: "Year of Make", aliases: ["yearofmake", "year", "makeyear", "yearofmanufacture", "mfgyear"] },
+  { field: "billValue", label: "Bill Value", aliases: ["billvalue", "billvaluecost", "billvaluecostrs", "cost", "vehiclecost", "billamount"] },
+] as const;
+
+function parseRowToLoan(row: any, failed: any[], rawRow?: any) {
   const contactNos = parseContactNumbers(String(row["contactNo"] || ""));
+  const rowCaseNo = () => String(row["caseNo"] || row["Case No"] || "").trim();
+
+  const ids: Record<string, string> = {};
+  for (const col of ID_COLUMNS) {
+    const value = col.clean(readIdColumn(row, rawRow, col.aliases));
+    if (!value) continue;
+    if (!col.pattern.test(value)) {
+      const shown = col.sensitive ? "" : ` "${value}"`;
+      failed.push({ caseNo: rowCaseNo(), error: `Invalid ${col.label}${shown} (${col.rule})` });
+      return null;
+    }
+    ids[col.field] = value;
+  }
+
+  const vehicle: Record<string, string | number> = {};
+  for (const col of VEHICLE_TEXT_COLUMNS) {
+    let value = String(pickColumn(row, col.aliases) ?? "").trim();
+    if (col.field === "rcNo") value = value.replace(/\s+/g, "").toUpperCase();
+    if (value) vehicle[col.field] = value;
+  }
+  for (const col of VEHICLE_NUMBER_COLUMNS) {
+    const value = String(pickColumn(row, col.aliases) ?? "").replace(/[,\s₹]/g, "");
+    if (!value) continue;
+    if (!/^\d+(\.\d+)?$/.test(value)) {
+      failed.push({ caseNo: rowCaseNo(), error: `Invalid ${col.label} "${value}" (must be a number)` });
+      return null;
+    }
+    vehicle[col.field] = Number(value);
+  }
+
   const parsedRow = {
     caseNo: String(row["caseNo"] || "").trim(),
     name: String(row["name"] || "").trim(),
@@ -118,6 +212,8 @@ function parseRowToLoan(row: any, failed: any[]) {
     annualInterest: Number(String(row["annualInterest"] || "").replace(/[^0-9.]/g, "")),
     startDate: new Date(row["startDate"]),
     emiDate: new Date(row["emiDate"]),
+    ...ids,
+    ...vehicle,
   };
 
   const invalid = [
@@ -153,10 +249,12 @@ export const uploadLoansCSV = async (req: Request, res: Response) => {
       const workbook = XLSX.read(req.file.buffer, { type: "buffer", cellDates: true });
       const sheet = workbook.Sheets[workbook.SheetNames[0]];
       const rows: any[] = XLSX.utils.sheet_to_json(sheet, { raw: false });
-      for (const row of rows) {
-        const parsed = parseRowToLoan(row, failed);
+      // Same rows with underlying cell values, for ID columns (see readIdColumn).
+      const rawRows: any[] = XLSX.utils.sheet_to_json(sheet, { raw: true });
+      rows.forEach((row, i) => {
+        const parsed = parseRowToLoan(row, failed, rawRows[i]);
         if (parsed) loans.push(parsed);
-      }
+      });
     } else {
       // Parse CSV from buffer
       await new Promise<void>((resolve, reject) => {
@@ -256,7 +354,7 @@ export const getLoanSchedule = async (req: Request, res: Response) => {
 
 export const filterLoans = async (req: Request, res: Response) => {
   try {
-    const { caseNo, name, prefix } = req.query; // prefix => MG / MC etc.
+    const { caseNo, name, prefix } = req.query; // prefix => MG / MC / MGreen
 
     const loans = await loanService.filterLoans({
       caseNo: caseNo as string,
@@ -727,82 +825,12 @@ export const getInstallmentsByCaseNo = async (req: Request, res: Response) => {
         STATUS_CODES.NOT_FOUND
       );
     }
-    const {
-      loanAmount = 0,
-      annualInterest = 0,
-      tenure = 0,
-      startDate,
-    } = loan;
-    const r = annualInterest / 12 / 100;
-    const EMI =
-      (loanAmount * r * Math.pow(1 + r, tenure)) /
-      (Math.pow(1 + r, tenure) - 1);
-
-    const totalPayable = EMI * tenure;
-    const annualInterestAmount = totalPayable - loanAmount;
-    const stock = loanAmount + annualInterestAmount;
-    const filteredInstallments = installments.filter(
-      (inst) => inst.status === "Paid" || inst.status === "Due"
+    const { loanAmount = 0, annualInterest = 0, tenure = 0, startDate } = loan;
+    const { stock, totalInstallments, mergedList } = buildInstallmentLedger(
+      loan,
+      installments,
+      transactions
     );
-
-    let merged: any[] = [];
-    merged.push({
-      type: "finance",
-      date: startDate,
-      narration: `Amount Financed Case No ${caseNo}`,
-      stockOS: stock.toFixed(2),
-      instDue: 0,
-      received: 0,
-      uiColor: "gray",
-    });
-    
-    filteredInstallments.forEach((inst) => {
-      const stockOSValue =
-        Number(inst.principalDue || 0) +
-        Number(inst.futureUnearnedInterestLoanSchedule || 0);
-
-      merged.push({
-        type: "installment",
-        instId: inst._id,
-        date: inst.voucherDate,
-        narration: "EMI Installment",
-        status: inst.status,
-        stockOS: stockOSValue.toFixed(2),
-        instDue: Number(inst.emi || 0),
-        received: 0,
-        uiColor: inst.status === "Paid" ? "green" : "yellow",
-      });
-    });
-    transactions.forEach((txn: any) => {
-      merged.push({
-        type: "txn",
-        txnId: txn._id,
-        // NACH transactions carry the real payment date in Value_Date
-        // ("DD/MM/YYYY"); txn.date is just when the row was uploaded.
-        date: parseDDMMYYYY(txn.Value_Date) || txn.date,
-        narration: txn.paymentMode,
-        stockOS: stock.toFixed(2),
-        instDue: 0,
-        remarks: txn.remarks,
-        received: Number(txn.amount || 0),
-        uiColor: "blue",
-      });
-    });
-
-    merged.sort(
-      (a, b) => new Date(a.date).getTime() - new Date(b.date).getTime()
-    );
-
-    let runningBalance = 0;
-    merged = merged.map((row) => {
-      runningBalance =
-        runningBalance + Number(row.received || 0) - Number(row.instDue || 0);
-
-      return {
-        ...row,
-        balance: runningBalance.toFixed(2),
-      };
-    });
 
     return sendSuccessResponse(
       res,
@@ -813,13 +841,48 @@ export const getInstallmentsByCaseNo = async (req: Request, res: Response) => {
         tenure,
         startDate,
         stock,
-        totalInstallments: filteredInstallments.length,
-        mergedList: merged,
+        totalInstallments,
+        mergedList,
       },
       "Merged list calculated successfully"
     );
   } catch (error: any) {
     console.error("Error:", error);
+    return sendErrorResponse(res, error, STATUS_CODES.INTERNAL_SERVER_ERROR);
+  }
+};
+
+// GET /loans-master-export?prefix=MG|MC|MGreen — one .xlsx for that dealer
+// line, one sheet per case (details, installment chart, amort chart).
+export const downloadMasterExport = async (req: Request, res: Response) => {
+  try {
+    const prefix = resolveCasePrefix(req.query.prefix);
+    if (!prefix) {
+      return sendErrorResponse(
+        res,
+        { message: "prefix must be one of MG, MC, MGreen" },
+        STATUS_CODES.BAD_REQUEST
+      );
+    }
+
+    const { buffer, caseCount } = await generateMasterExport(prefix);
+    if (caseCount === 0) {
+      return sendErrorResponse(
+        res,
+        { message: `No ${prefix} cases found` },
+        STATUS_CODES.NOT_FOUND
+      );
+    }
+
+    const stamp = new Date().toISOString().slice(0, 10);
+    res.setHeader(
+      "Content-Type",
+      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    );
+    res.attachment(`${prefix}_Master_Export_${stamp}.xlsx`);
+    res.send(buffer);
+  } catch (error: any) {
+    console.error("Master export error:", error);
     return sendErrorResponse(res, error, STATUS_CODES.INTERNAL_SERVER_ERROR);
   }
 };
@@ -860,6 +923,9 @@ export const addCaseRemark = async (req: Request, res: Response) => {
     }
 
     const remark = await CaseRemark.create({ caseNo, text: text.trim() });
+    await CaseActivity.create({ caseNo, type: "remark_added", message: `Remark added: "${text.trim()}"` }).catch(
+      (err) => console.error("Failed to log case activity:", err)
+    );
     return sendSuccessResponse(res, remark, "Remark added successfully", STATUS_CODES.CREATED);
   } catch (error: any) {
     console.error("Error adding case remark:", error);
@@ -874,6 +940,11 @@ export const deleteCaseRemark = async (req: Request, res: Response) => {
     if (!remark) {
       return sendErrorResponse(res, { message: "Remark not found." }, 404);
     }
+    await CaseActivity.create({
+      caseNo: remark.caseNo,
+      type: "remark_deleted",
+      message: `Remark deleted: "${remark.text}"`,
+    }).catch((err) => console.error("Failed to log case activity:", err));
     return sendSuccessResponse(res, {}, "Remark deleted successfully");
   } catch (error: any) {
     console.error("Error deleting case remark:", error);
@@ -1024,6 +1095,33 @@ export const foreclosureLoansBulk = async (req: Request, res: Response) => {
   }
 };
 
+
+export const updateLoanDetails = async (req: Request, res: Response) => {
+  try {
+    const { caseNo } = req.params as { caseNo: string };
+    const { reason, ...updates } = req.body || {};
+
+    const result = await loanService.updateLoanDetails(
+      caseNo,
+      updates,
+      typeof reason === "string" && reason.trim() ? reason.trim() : undefined
+    );
+
+    if (!result.success) {
+      const status = result.message?.includes("not found") ? STATUS_CODES.NOT_FOUND : STATUS_CODES.BAD_REQUEST;
+      return sendErrorResponse(res, { message: result.message as string }, status);
+    }
+
+    return sendSuccessResponse(
+      res,
+      { loan: result.loan, caseNo: result.caseNo, changes: result.changes },
+      "Case updated successfully."
+    );
+  } catch (error: any) {
+    console.error("Error updating case:", error);
+    return sendErrorResponse(res, { message: error.message || "Internal Server Error" }, 500);
+  }
+};
 
 export const editTransaction = async (req: Request, res: Response) => {
   try {

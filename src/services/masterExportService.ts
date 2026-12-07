@@ -1,0 +1,499 @@
+import ExcelJS from "exceljs";
+import { Loan } from "../models/loanModel";
+import { LoanSchedule } from "../models/LoanSchedule";
+import Transaction from "../models/Transaction";
+import { parseDDMMYYYY } from "../helper";
+import { casePrefixQuery } from "./loanService";
+
+// ---------------------------------------------------------------------------
+// Installment chart ("ledger") — shared by the case page's Installment Chart
+// (GET /installments/:caseNo) and the master export, so both always agree.
+// ---------------------------------------------------------------------------
+
+export interface InstallmentLedgerRow {
+  type: "finance" | "installment" | "txn";
+  instId?: any;
+  txnId?: any;
+  date: any;
+  narration: string;
+  status?: string;
+  stockOS: string;
+  instDue: number;
+  received: number;
+  remarks?: string;
+  uiColor: "gray" | "green" | "yellow" | "blue";
+  balance: string;
+}
+
+// installments must be sorted by voucherDate and transactions by date
+// (ascending): rows sharing a date keep that relative order.
+export const buildInstallmentLedger = (
+  loan: any,
+  installments: any[],
+  transactions: any[]
+) => {
+  const caseNo = loan.caseNo;
+  const loanAmount = loan.loanAmount ?? 0;
+  const annualInterest = loan.annualInterest ?? 0;
+  const tenure = loan.tenure ?? 0;
+
+  const r = annualInterest / 12 / 100;
+  const EMI =
+    (loanAmount * r * Math.pow(1 + r, tenure)) /
+    (Math.pow(1 + r, tenure) - 1);
+
+  const totalPayable = EMI * tenure;
+  const annualInterestAmount = totalPayable - loanAmount;
+  const stock = loanAmount + annualInterestAmount;
+  const filteredInstallments = installments.filter(
+    (inst) => inst.status === "Paid" || inst.status === "Due"
+  );
+
+  const merged: Omit<InstallmentLedgerRow, "balance">[] = [];
+  merged.push({
+    type: "finance",
+    date: loan.startDate,
+    narration: `Amount Financed Case No ${caseNo}`,
+    stockOS: stock.toFixed(2),
+    instDue: 0,
+    received: 0,
+    uiColor: "gray",
+  });
+
+  filteredInstallments.forEach((inst) => {
+    const stockOSValue =
+      Number(inst.principalDue || 0) +
+      Number(inst.futureUnearnedInterestLoanSchedule || 0);
+
+    merged.push({
+      type: "installment",
+      instId: inst._id,
+      date: inst.voucherDate,
+      narration: "EMI Installment",
+      status: inst.status,
+      stockOS: stockOSValue.toFixed(2),
+      instDue: Number(inst.emi || 0),
+      received: 0,
+      uiColor: inst.status === "Paid" ? "green" : "yellow",
+    });
+  });
+
+  transactions.forEach((txn: any) => {
+    merged.push({
+      type: "txn",
+      txnId: txn._id,
+      // NACH transactions carry the real payment date in Value_Date
+      // ("DD/MM/YYYY"); txn.date is just when the row was uploaded.
+      date: parseDDMMYYYY(txn.Value_Date) || txn.date,
+      narration: txn.paymentMode,
+      stockOS: stock.toFixed(2),
+      instDue: 0,
+      remarks: txn.remarks,
+      received: Number(txn.amount || 0),
+      uiColor: "blue",
+    });
+  });
+
+  merged.sort(
+    (a, b) => new Date(a.date).getTime() - new Date(b.date).getTime()
+  );
+
+  let runningBalance = 0;
+  const mergedList: InstallmentLedgerRow[] = merged.map((row) => {
+    runningBalance =
+      runningBalance + Number(row.received || 0) - Number(row.instDue || 0);
+    return { ...row, balance: runningBalance.toFixed(2) };
+  });
+
+  return {
+    stock,
+    totalInstallments: filteredInstallments.length,
+    mergedList,
+  };
+};
+
+// ---------------------------------------------------------------------------
+// Master export: one workbook per dealer line, one sheet per case.
+// ---------------------------------------------------------------------------
+
+export const CASE_PREFIXES = ["MG", "MC", "MGreen"] as const;
+export type CasePrefix = (typeof CASE_PREFIXES)[number];
+
+export const resolveCasePrefix = (raw: unknown): CasePrefix | undefined => {
+  const v = String(raw ?? "").trim().toLowerCase();
+  return CASE_PREFIXES.find((p) => p.toLowerCase() === v);
+};
+
+const LAST_COL = 10; // A..J — the installment chart is the widest table
+const COL_WIDTHS = [7, 16, 30, 14, 14, 14, 14, 14, 8, 34];
+const MONEY = "#,##0.00";
+const DATE = "dd/mm/yyyy";
+
+const FILL = {
+  title: "FF1E3A8A",
+  section: "FF2563EB",
+  header: "FFE5E7EB",
+  label: "FFF3F4F6",
+  gray: "FFF3F4F6",
+  green: "FFDCFCE7",
+  yellow: "FFFEF9C3",
+  blue: "FFDBEAFE",
+  red: "FFFEE2E2",
+};
+
+const solid = (argb: string): ExcelJS.Fill => ({
+  type: "pattern",
+  pattern: "solid",
+  fgColor: { argb },
+});
+
+const thin: Partial<ExcelJS.Borders> = {
+  top: { style: "thin", color: { argb: "FFD1D5DB" } },
+  left: { style: "thin", color: { argb: "FFD1D5DB" } },
+  bottom: { style: "thin", color: { argb: "FFD1D5DB" } },
+  right: { style: "thin", color: { argb: "FFD1D5DB" } },
+};
+
+// Dates are stored as local midnight on an IST server, or UTC midnight on a
+// UTC one; the app shows them in the browser's IST. Pin the IST calendar day
+// so a cell never lands on the previous day whatever the server's timezone.
+const toExcelDate = (value: any): Date | null => {
+  if (!value) return null;
+  const t = new Date(value).getTime();
+  if (isNaN(t)) return null;
+  const ist = new Date(t + 330 * 60 * 1000);
+  return new Date(
+    Date.UTC(ist.getUTCFullYear(), ist.getUTCMonth(), ist.getUTCDate())
+  );
+};
+
+const num = (v: any): number | null => {
+  if (v === undefined || v === null || v === "") return null;
+  const n = Number(v);
+  return isNaN(n) ? null : n;
+};
+
+const text = (v: any): string => {
+  if (v === undefined || v === null) return "";
+  return String(v).trim();
+};
+
+// Excel sheet names: max 31 chars, no \ / ? * [ ] :, unique per workbook.
+const sheetNameFor = (caseNo: string, used: Set<string>): string => {
+  const base = (text(caseNo) || "Case").replace(/[\\/?*[\]:]/g, "-").slice(0, 31);
+  let name = base;
+  for (let i = 2; used.has(name.toLowerCase()); i++) {
+    const suffix = ` (${i})`;
+    name = base.slice(0, 31 - suffix.length) + suffix;
+  }
+  used.add(name.toLowerCase());
+  return name;
+};
+
+const sectionRow = (ws: ExcelJS.Worksheet, title: string) => {
+  const row = ws.addRow([title]);
+  ws.mergeCells(row.number, 1, row.number, LAST_COL);
+  row.height = 20;
+  const cell = row.getCell(1);
+  cell.font = { bold: true, color: { argb: "FFFFFFFF" }, size: 11 };
+  cell.fill = solid(FILL.section);
+  cell.alignment = { vertical: "middle" };
+};
+
+const headerRow = (ws: ExcelJS.Worksheet, headers: string[]) => {
+  const row = ws.addRow(headers);
+  row.eachCell((cell) => {
+    cell.font = { bold: true };
+    cell.fill = solid(FILL.header);
+    cell.border = thin;
+    cell.alignment = { horizontal: "center", vertical: "middle", wrapText: true };
+  });
+};
+
+type DetailValue = { v: any; fmt?: string };
+type Detail = [string, DetailValue];
+
+// Writes label/value pairs three to a row: label A:B, value C | label D:E,
+// value F:G | label H:I, value J.
+const PAIR_SLOTS: [number, number, number, number][] = [
+  [1, 2, 3, 3],
+  [4, 5, 6, 7],
+  [8, 9, 10, 10],
+];
+
+const detailsBlock = (ws: ExcelJS.Worksheet, details: Detail[]) => {
+  for (let i = 0; i < details.length; i += 3) {
+    const row = ws.addRow([]);
+    const r = row.number;
+    details.slice(i, i + 3).forEach(([label, value], j) => {
+      const [l1, l2, v1, v2] = PAIR_SLOTS[j];
+      if (l2 > l1) ws.mergeCells(r, l1, r, l2);
+      if (v2 > v1) ws.mergeCells(r, v1, r, v2);
+
+      const lc = row.getCell(l1);
+      lc.value = label;
+      lc.font = { bold: true, color: { argb: "FF374151" } };
+      lc.fill = solid(FILL.label);
+      lc.border = thin;
+
+      const vc = row.getCell(v1);
+      vc.value = value.v === undefined || value.v === "" ? null : value.v;
+      if (value.fmt) vc.numFmt = value.fmt;
+      vc.alignment = { horizontal: "left" };
+      vc.border = thin;
+    });
+  }
+};
+
+const fullWidthDetail = (ws: ExcelJS.Worksheet, label: string, value: string) => {
+  const row = ws.addRow([]);
+  const r = row.number;
+  ws.mergeCells(r, 1, r, 2);
+  ws.mergeCells(r, 3, r, LAST_COL);
+  const lc = row.getCell(1);
+  lc.value = label;
+  lc.font = { bold: true, color: { argb: "FF374151" } };
+  lc.fill = solid(FILL.label);
+  lc.border = thin;
+  const vc = row.getCell(3);
+  vc.value = value || null;
+  vc.alignment = { wrapText: true, vertical: "top" };
+  vc.border = thin;
+};
+
+const writeCaseSheet = (
+  ws: ExcelJS.Worksheet,
+  loan: any,
+  schedule: any[],
+  transactions: any[]
+) => {
+  COL_WIDTHS.forEach((w, i) => (ws.getColumn(i + 1).width = w));
+  ws.pageSetup = {
+    orientation: "landscape",
+    fitToPage: true,
+    fitToWidth: 1,
+    fitToHeight: 0,
+    paperSize: 9, // A4
+  };
+
+  // ---- Title ----
+  const title = ws.addRow([
+    `Case No: ${text(loan.caseNo)}   —   ${text(loan.name)}`,
+  ]);
+  ws.mergeCells(title.number, 1, title.number, LAST_COL);
+  title.height = 24;
+  title.getCell(1).font = { bold: true, size: 14, color: { argb: "FFFFFFFF" } };
+  title.getCell(1).fill = solid(FILL.title);
+  title.getCell(1).alignment = { vertical: "middle" };
+  ws.addRow([]);
+
+  // ---- Case details ----
+  const paid = schedule.filter((s) => s.status === "Paid").length;
+  const due = schedule.filter((s) => s.status === "Due").length;
+  const pending = schedule.filter((s) => s.status === "Pending").length;
+  const totalEMI = schedule.reduce((s, x) => s + (x.emi || 0), 0);
+  const totalInterest = schedule.reduce((s, x) => s + (x.interestAmt || 0), 0);
+  const totalPrincipal = schedule.reduce(
+    (s, x) => s + (x.principalReduction || 0),
+    0
+  );
+  const contact = Array.isArray(loan.contactNo)
+    ? loan.contactNo.filter((c: any) => c !== null && c !== undefined).join(", ")
+    : text(loan.contactNo);
+
+  sectionRow(ws, "CASE DETAILS");
+  const details: Detail[] = [
+    ["Case No", { v: text(loan.caseNo) }],
+    ["Customer Name", { v: text(loan.name) }],
+    ["Status", { v: loan.status === "foreclosed" ? "Foreclosed" : "Active" }],
+    ["Contact", { v: contact }],
+    ["Loan Amount", { v: num(loan.loanAmount), fmt: MONEY }],
+    ["Tenure", { v: loan.tenure ? `${loan.tenure} months` : "" }],
+    ["Annual Interest", { v: loan.annualInterest != null ? `${loan.annualInterest}%` : "" }],
+    ["Start Date", { v: toExcelDate(loan.startDate), fmt: DATE }],
+    ["EMI Date", { v: toExcelDate(loan.emiDate), fmt: DATE }],
+    ["UMRN", { v: text(loan.umrnNo) || "Not Available" }],
+    ["Ledger Balance", { v: num(loan.ledgerBalance ?? 0), fmt: MONEY }],
+    ["Principal Outstanding", { v: num(loan.principalOutstands), fmt: MONEY }],
+    ["Future Unearned Int.", { v: num(loan.futureUnearnedInterest), fmt: MONEY }],
+    ["Total EMI", { v: totalEMI, fmt: MONEY }],
+    ["Total Interest", { v: totalInterest, fmt: MONEY }],
+    ["Total Principal", { v: totalPrincipal, fmt: MONEY }],
+    ["EMIs Paid / Due / Pending", { v: `${paid} / ${due} / ${pending}` }],
+    ["Chassis No", { v: text(loan.CHASSISNO) }],
+    ["Engine No", { v: text(loan.ENGINENO) }],
+    ["Vehicle Category", { v: text(loan.vehicleCategory) }],
+    ["Make", { v: text(loan.vehicleMake) }],
+    ["Model", { v: text(loan.vehicleModel) }],
+    ["Year of Make", { v: text(loan.yearOfMake) }],
+    ["Bill Value", { v: num(loan.billValue), fmt: MONEY }],
+    ["Purpose", { v: text(loan.purpose) }],
+    ["RC/Vehicle No", { v: text(loan.rcNo) }],
+    ["Bank Name", { v: text(loan.bankName) }],
+    ["Account No", { v: text(loan.bankaccountnumber) }],
+    ["IFSC Code", { v: text(loan.ifcecode) }],
+    ["Account Type", { v: text(loan.accountype) }],
+    ["Bank Branch", { v: text(loan.bankbranch) }],
+    ["Aadhar No", { v: text(loan.addharNo) }],
+    ["PAN No", { v: text(loan.panNo) }],
+    ["Voter ID", { v: text(loan.voterId) }],
+    ["Ration Card No", { v: text(loan.rationCardNo) }],
+  ];
+  if (loan.status === "foreclosed") {
+    details.push(
+      ["Foreclosure Date", { v: toExcelDate(loan.foreclosureDate), fmt: DATE }],
+      ["Foreclosure Amount", { v: num(loan.foreclosureAmount), fmt: MONEY }],
+      ["Foreclosure Charges", { v: num(loan.foreclosureCharges), fmt: MONEY }]
+    );
+  }
+  fullWidthDetail(ws, "Address", text(loan.address));
+  detailsBlock(ws, details);
+  ws.addRow([]);
+
+  // ---- Installment chart ----
+  sectionRow(ws, "INSTALLMENT CHART");
+  headerRow(ws, [
+    "SNO",
+    "Date",
+    "Narration",
+    "Stock(OS)",
+    "Inst Due",
+    "Recvd",
+    "Status",
+    "Balance",
+    "Dr/Cr",
+    "Remarks",
+  ]);
+  const { mergedList } = buildInstallmentLedger(loan, schedule, transactions);
+  mergedList.forEach((row, idx) => {
+    const balance = Number(row.balance ?? 0);
+    const r = ws.addRow([
+      idx + 1,
+      toExcelDate(row.date),
+      text(row.narration),
+      num(row.stockOS),
+      row.instDue ? Math.abs(row.instDue) : null,
+      row.received ? Math.abs(row.received) : null,
+      row.type === "installment" ? text(row.status) : "",
+      Math.abs(balance),
+      balance > 0 ? "Dr" : balance < 0 ? "Cr" : "",
+      text(row.remarks),
+    ]);
+    const fill = solid(FILL[row.uiColor] ?? FILL.gray);
+    r.eachCell({ includeEmpty: true }, (cell, col) => {
+      if (col > LAST_COL) return;
+      cell.fill = fill;
+      cell.border = thin;
+    });
+    r.getCell(2).numFmt = DATE;
+    [4, 5, 6, 8].forEach((c) => (r.getCell(c).numFmt = MONEY));
+    r.getCell(1).alignment = { horizontal: "center" };
+    r.getCell(7).alignment = { horizontal: "center" };
+    r.getCell(9).alignment = { horizontal: "center" };
+    r.getCell(10).alignment = { wrapText: true, vertical: "top" };
+  });
+  ws.addRow([]);
+  ws.addRow([]);
+
+  // ---- Amort chart ----
+  sectionRow(ws, "AMORT CHART");
+  headerRow(ws, [
+    "S.No",
+    "Voucher ID",
+    "Date",
+    "EMI",
+    "Interest",
+    "Principal",
+    "Outstanding",
+    "Status",
+  ]);
+  if (schedule.length === 0) {
+    const r = ws.addRow(["No amortization schedule for this case"]);
+    ws.mergeCells(r.number, 1, r.number, 8);
+    r.getCell(1).font = { italic: true, color: { argb: "FF6B7280" } };
+  }
+  schedule.forEach((s, idx) => {
+    const r = ws.addRow([
+      idx + 1,
+      text(s.voucherId),
+      toExcelDate(s.voucherDate),
+      num(s.emi),
+      num(s.interestAmt),
+      num(s.principalReduction),
+      num(s.principalDue),
+      text(s.status),
+    ]);
+    r.eachCell({ includeEmpty: true }, (cell, col) => {
+      if (col > 8) return;
+      cell.border = thin;
+    });
+    r.getCell(1).alignment = { horizontal: "center" };
+    r.getCell(3).numFmt = DATE;
+    r.getCell(3).alignment = { horizontal: "left" };
+    [4, 5, 6, 7].forEach((c) => (r.getCell(c).numFmt = MONEY));
+    const statusCell = r.getCell(8);
+    statusCell.alignment = { horizontal: "center" };
+    if (s.status === "Paid") statusCell.fill = solid(FILL.green);
+    else if (s.status === "Due") statusCell.fill = solid(FILL.red);
+    else if (s.status === "Pending") statusCell.fill = solid(FILL.yellow);
+  });
+  if (schedule.length > 0) {
+    const t = ws.addRow(["", "", "Total", totalEMI, totalInterest, totalPrincipal, null, ""]);
+    for (let c = 1; c <= 8; c++) {
+      const cell = t.getCell(c);
+      cell.font = { bold: true };
+      cell.fill = solid(FILL.header);
+      cell.border = thin;
+    }
+    [4, 5, 6].forEach((c) => (t.getCell(c).numFmt = MONEY));
+  }
+};
+
+const groupByCaseNo = <T extends { caseNo?: string }>(rows: T[]) => {
+  const map = new Map<string, T[]>();
+  for (const row of rows) {
+    const key = row.caseNo ?? "";
+    let list = map.get(key);
+    if (!list) map.set(key, (list = []));
+    list.push(row);
+  }
+  return map;
+};
+
+export const generateMasterExport = async (
+  prefix: CasePrefix
+): Promise<{ buffer: Buffer; caseCount: number }> => {
+  const loans: any[] = await Loan.find({ caseNo: casePrefixQuery(prefix) }).lean();
+  loans.sort((a, b) =>
+    text(a.caseNo).localeCompare(text(b.caseNo), undefined, {
+      numeric: true,
+      sensitivity: "base",
+    })
+  );
+
+  const caseNos = loans.map((l) => l.caseNo);
+  const [schedules, transactions] = await Promise.all([
+    LoanSchedule.find({ caseNo: { $in: caseNos } }).sort({ voucherDate: 1 }).lean(),
+    Transaction.find({ caseNo: { $in: caseNos } }).sort({ date: 1 }).lean(),
+  ]);
+  const scheduleByCase = groupByCaseNo(schedules as any[]);
+  const txnsByCase = groupByCaseNo(transactions as any[]);
+
+  const workbook = new ExcelJS.Workbook();
+  workbook.creator = "Ganesh Motor LMS";
+  workbook.created = new Date();
+
+  const usedNames = new Set<string>();
+  for (const loan of loans) {
+    const ws = workbook.addWorksheet(sheetNameFor(loan.caseNo, usedNames));
+    writeCaseSheet(
+      ws,
+      loan,
+      scheduleByCase.get(loan.caseNo) ?? [],
+      txnsByCase.get(loan.caseNo) ?? []
+    );
+  }
+
+  const buffer = Buffer.from(await workbook.xlsx.writeBuffer());
+  return { buffer, caseCount: loans.length };
+};

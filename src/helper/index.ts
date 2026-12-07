@@ -36,6 +36,26 @@ export function sendErrorResponse(
   });
 }
 
+// Parses "DD/MM/YYYY" (or DD-MM-YY) text — the format NACH return files use
+// for Value_Date — into a local-time Date. A Date passes through unchanged.
+export function parseDDMMYYYY(value: unknown): Date | undefined {
+  if (value instanceof Date) {
+    return isNaN(value.getTime()) ? undefined : value;
+  }
+  const str = String(value ?? "").trim();
+  const match = str.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{2}|\d{4})$/);
+  if (!match) return undefined;
+  const [, day, month, rawYear] = match;
+  const year =
+    rawYear.length === 2 ? 2000 + Number(rawYear) : Number(rawYear);
+  const date = new Date(year, Number(month) - 1, Number(day));
+  // new Date() silently rolls an out-of-range month/day into later months/
+  // years instead of failing (e.g. month 30 becomes +2 years, month 6) —
+  // reject that instead of returning a nonsense date.
+  if (date.getMonth() !== Number(month) - 1) return undefined;
+  return isNaN(date.getTime()) ? undefined : date;
+}
+
 // export const statusCode = {
 //   ok: 200,
 //   created: 201,

@@ -22,8 +22,10 @@ router.get("/ledger-fetch", loanController.getLedgerLoans);
 router.get("/ledger-csv-download", loanController.downloadLedgerCSV);
 router.get("/loan-schedule-filter", loanController.filterLoanSchedule);
 router.get("/loan-schedule/:caseNo", loanController.getLoanSchedule);
+router.put("/loans/:caseNo", loanController.updateLoanDetails);
 router.get("/principal-due", loanController.getPrincipalDue);
 router.get("/loan-csv-download", loanController.downloadLoanCSV);
+router.get("/loans-master-export", loanController.downloadMasterExport);
 router.post(
   "/upload-transactions",
   upload.single("file"),
