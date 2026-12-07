@@ -13,10 +13,14 @@
  *   node scripts/create-receipts-for-paid-emis.js --commit  ← actually saves to DB
  */
 
+require("dotenv").config();
 const mongoose = require("mongoose");
 
-const MONGO_URI =
-  "mongodb+srv://maitriiinfotechsolutions_db_user:Maitrii3939@cluster0.rsadnsi.mongodb.net/";
+const MONGO_URI = process.env.MONGO_URI;
+if (!MONGO_URI) {
+  console.error("MONGO_URI is not set. Add it to .env before running this script.");
+  process.exit(1);
+}
 
 const DRY_RUN = !process.argv.includes("--commit");
 
@@ -59,7 +63,7 @@ const Transaction = mongoose.model("Transaction", transactionSchema);
 
 async function main() {
   await mongoose.connect(MONGO_URI);
-  console.log("Connected to MongoDB");
+  console.log(`Connected to MongoDB at ${mongoose.connection.host}/${mongoose.connection.name}`);
   console.log(DRY_RUN ? "\n*** DRY RUN — no DB writes ***\n" : "\n*** COMMIT MODE — writing to DB ***\n");
 
   // 1. Get all cases with at least one paid installment
