@@ -25,12 +25,10 @@ export const registerUser = async (req: Request, res: Response) => {
 
 export const loginUser = async (req: Request, res: Response) => {
   try {
-    console.log("LOGIN HIT — body:", req.body);
     const { email, password } = req.body;
 
     // Check if user exists
     const user = await User.findOne({ email });
-    console.log("USER FOUND:", user ? user.email : "null");
     if (!user) {
        res.status(400).json({ message: "Invalid email or password" });
        return
@@ -38,7 +36,6 @@ export const loginUser = async (req: Request, res: Response) => {
 
     // Check password
     const isPasswordValid = await user.comparePassword(password);
-    console.log("PASSWORD VALID:", isPasswordValid);
     if (!isPasswordValid) {
        res.status(400).json({ message: "Invalid email or password" });return
     }
