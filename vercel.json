@@ -8,11 +8,5 @@
   "routes": [
     { "src": "/api/(.*)", "dest": "/index.ts" },
     { "src": "/", "dest": "/index.ts" }
-  ],
-  "crons": [
-    {
-      "path": "/api/run-cron",
-      "schedule": "0 0 * * *"
-    }
   ]
 }
