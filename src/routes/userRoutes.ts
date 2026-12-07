@@ -1,11 +1,11 @@
 import express from "express";
-import { changePassword, loginUser, registerUser } from "../controllers/userController";
+import { changePassword, loginUser } from "../controllers/userController";
 
 
 const router = express.Router();
 
-// POST /api/auth/register
-router.post("/register", registerUser);
+// No public /register route: users are created on the server with
+// `npm run register-user`.
 
 // POST /api/auth/login
 router.post("/login", loginUser);

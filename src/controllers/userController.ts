@@ -2,26 +2,9 @@ import { Request, Response } from "express";
 import jwt from "jsonwebtoken";
 import { User } from "../models/userModel";
 
-export const registerUser = async (req: Request, res: Response) => {
-  try {
-    const { name, email, password } = req.body;
-
-    // Check if user already exists
-    const existingUser = await User.findOne({ email });
-    if (existingUser) {
-       res.status(400).json({ message: "User already exists" });return
-    }
-
-    // Create new user
-    const user = new User({ name, email, password });
-    await user.save();
-
-    res.status(201).json({ message: "User registered successfully", user: { name: user.name, email: user.email } });
-  } catch (error) {
-    console.error("Registration error:", error);
-    res.status(500).json({ message: "Server error" });
-  }
-};
+// There is deliberately no public sign-up endpoint: anyone who can create an
+// account can read every loan. Create users on the server with
+// `npm run register-user` (src/scripts/registerUser.ts).
 
 export const loginUser = async (req: Request, res: Response) => {
   try {
