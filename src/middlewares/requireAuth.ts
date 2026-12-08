@@ -1,3 +1,4 @@
+import { logger } from "../lib/logger";
 import { NextFunction, Request, Response } from "express";
 import jwt from "jsonwebtoken";
 import { getJwtSecret } from "../config/jwt";
@@ -21,7 +22,7 @@ export const requireAuth = (req: Request, res: Response, next: NextFunction) => 
   try {
     secret = getJwtSecret();
   } catch (err: any) {
-    console.error("Auth check failed:", err.message);
+    logger.error({ err: err.message }, "Auth check failed");
     res.status(500).json({ message: "Server error" });
     return;
   }

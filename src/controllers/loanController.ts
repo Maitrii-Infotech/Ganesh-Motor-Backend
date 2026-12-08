@@ -1,3 +1,4 @@
+import { logger } from "../lib/logger";
 import { Request, Response } from "express";
 import * as loanService from "../services/loanService";
 import { Loan } from "../models/loanModel";
@@ -91,7 +92,7 @@ export const createLoan = async (req: Request, res: Response) => {
       STATUS_CODES.CREATED
     );
   } catch (error: any) {
-    console.error("Error creating loan:", error);
+    logger.error({ err: error }, "Error creating loan");
     sendErrorResponse(res, error, STATUS_CODES.BAD_REQUEST);
   }
 };
@@ -360,7 +361,7 @@ export const uploadUmrnFile = async (req: Request, res: Response) => {
     const summary = await loanService.processUmrnFile(results);
     sendSuccessResponse(res, summary, "File processed successfully", 200);
   } catch (error: any) {
-    console.error("Upload file error:", error);
+    logger.error({ err: error }, "Upload file error");
     sendErrorResponse(res, error.message, 500);
   }
 };
@@ -385,7 +386,7 @@ export const getLoanSchedule = async (req: Request, res: Response) => {
       "Loan schedule fetched successfully"
     );
   } catch (error: any) {
-    console.error("Error fetching loan schedule:", error);
+    logger.error({ err: error }, "Error fetching loan schedule");
     return sendErrorResponse(res, error, STATUS_CODES.INTERNAL_SERVER_ERROR);
   }
 };
@@ -402,7 +403,7 @@ export const filterLoans = async (req: Request, res: Response) => {
 
     sendSuccessResponse(res, loans, "Loans filtered successfully");
   } catch (error: any) {
-    console.error("Error filtering loans:", error);
+    logger.error({ err: error }, "Error filtering loans");
     sendErrorResponse(res, error, STATUS_CODES.INTERNAL_SERVER_ERROR);
   }
 };
@@ -412,7 +413,7 @@ export const getAllLoans = async (_req: Request, res: Response) => {
     const loans = await loanService.getAllLoans();
     sendSuccessResponse(res, loans, "All loans fetched successfully");
   } catch (error: any) {
-    console.error("Error fetching loans:", error);
+    logger.error({ err: error }, "Error fetching loans");
     sendErrorResponse(res, error, STATUS_CODES.INTERNAL_SERVER_ERROR);
   }
 };
@@ -423,7 +424,7 @@ export const getPaidLoans = async (_req: Request, res: Response) => {
 
     sendSuccessResponse(res, loans, "All loans fetched successfully");
   } catch (error: any) {
-    console.error("Error fetching loans:", error);
+    logger.error({ err: error }, "Error fetching loans");
     sendErrorResponse(res, error, STATUS_CODES.INTERNAL_SERVER_ERROR);
   }
 };
@@ -433,7 +434,7 @@ export const getForeclosedLoans = async (_req: Request, res: Response) => {
     const loans = await loanService.getForeclosedLoans();
     sendSuccessResponse(res, loans, "Foreclosed loans fetched successfully");
   } catch (error: any) {
-    console.error("Error fetching foreclosed loans:", error);
+    logger.error({ err: error }, "Error fetching foreclosed loans");
     sendErrorResponse(res, error, STATUS_CODES.INTERNAL_SERVER_ERROR);
   }
 };
@@ -443,7 +444,7 @@ export const getExpiredLoans = async (_req: Request, res: Response) => {
     const loans = await loanService.getExpiredLoans();
     sendSuccessResponse(res, loans, "Expired loans fetched successfully");
   } catch (error: any) {
-    console.error("Error fetching expired loans:", error);
+    logger.error({ err: error }, "Error fetching expired loans");
     sendErrorResponse(res, error, STATUS_CODES.INTERNAL_SERVER_ERROR);
   }
 };
@@ -461,7 +462,7 @@ export const getLedgerLoans = async (req: Request, res: Response) => {
 
     sendSuccessResponse(res, loans, "Ledger loans fetched successfully");
   } catch (error: any) {
-    console.error("Error fetching ledger loans:", error);
+    logger.error({ err: error }, "Error fetching ledger loans");
     sendErrorResponse(res, error, STATUS_CODES.INTERNAL_SERVER_ERROR);
   }
 };
@@ -484,7 +485,7 @@ export const downloadLedgerCSV = async (
     res.attachment("ledger_export.csv");
     res.send(csvData);
   } catch (error: any) {
-    console.error("Ledger CSV Download Error:", error);
+    logger.error({ err: error }, "Ledger CSV Download Error");
     sendErrorResponse(res, error, STATUS_CODES.INTERNAL_SERVER_ERROR);
   }
 };
@@ -508,7 +509,7 @@ export const getPrincipalDue = async (req: Request, res: Response) => {
       "Principal due fetched successfully"
     );
   } catch (error: any) {
-    console.error("Error fetching principal due:", error);
+    logger.error({ err: error }, "Error fetching principal due");
     sendErrorResponse(
       res,
       error.message || "Internal Server Error",
@@ -541,7 +542,7 @@ export const filterLoanSchedule = async (req: Request, res: Response) => {
       "Filtered loan schedules fetched successfully"
     );
   } catch (error: any) {
-    console.error("Error filtering loan schedules:", error);
+    logger.error({ err: error }, "Error filtering loan schedules");
     sendErrorResponse(res, error, 500);
   }
 };
@@ -572,7 +573,7 @@ export const downloadLoanCSV = async (
     res.attachment("loan_schedule_export.csv");
     res.send(csv);
   } catch (error: any) {
-    console.error("CSV Download Error:", error);
+    logger.error({ err: error }, "CSV Download Error");
     sendErrorResponse(res, error, 500);
   }
 };
@@ -599,7 +600,7 @@ export const uploadTransactions = async (req: Request, res: Response) => {
       "Transactions uploaded and saved successfully"
     );
   } catch (error: any) {
-    console.error("Error processing file:", error);
+    logger.error({ err: error }, "Error processing file");
     sendErrorResponse(
       res,
       error.message || "Internal Server Error",
@@ -649,7 +650,7 @@ export const getUploadedTransactions = async (req: Request, res: Response) => {
       "Transactions fetched successfully"
     );
   } catch (error: any) {
-    console.error("Error fetching transactions:", error);
+    logger.error({ err: error }, "Error fetching transactions");
     sendErrorResponse(
       res,
       error.message || "Internal Server Error",
@@ -694,7 +695,7 @@ export const updateLedgerBalance = async (req: Request, res: Response) => {
       200
     );
   } catch (error: any) {
-    console.error("Error in ledger update:", error);
+    logger.error({ err: error }, "Error in ledger update");
     return sendErrorResponse(
       res,
       error.message || "Internal Server Error",
@@ -850,7 +851,7 @@ export const bulkLedgerUpload = async (req: Request, res: Response) => {
       200
     );
   } catch (error: any) {
-    console.error("Bulk upload error:", error);
+    logger.error({ err: error }, "Bulk upload error");
     return sendErrorResponse(
       res,
       error.message || "Internal server error",
@@ -907,7 +908,7 @@ export const getInstallmentsByCaseNo = async (req: Request, res: Response) => {
       "Merged list calculated successfully"
     );
   } catch (error: any) {
-    console.error("Error:", error);
+    logger.error({ err: error }, "Error");
     return sendErrorResponse(res, error, STATUS_CODES.INTERNAL_SERVER_ERROR);
   }
 };
@@ -942,7 +943,7 @@ export const downloadMasterExport = async (req: Request, res: Response) => {
     res.attachment(`${prefix}_Master_Export_${stamp}.xlsx`);
     res.send(buffer);
   } catch (error: any) {
-    console.error("Master export error:", error);
+    logger.error({ err: error }, "Master export error");
     return sendErrorResponse(res, error, STATUS_CODES.INTERNAL_SERVER_ERROR);
   }
 };
@@ -955,7 +956,7 @@ export const runCronJob = async (req: Request, res: Response) => {
       : `Cron done. Processed: ${result.processed}, Skipped: ${result.skipped}`;
     sendSuccessResponse(res, result, message);
   } catch (error: any) {
-    console.error("Cron error:", error);
+    logger.error({ err: error }, "Cron error");
     sendErrorResponse(res, error.message || "Cron failed", STATUS_CODES.INTERNAL_SERVER_ERROR);
   }
 };
@@ -966,7 +967,7 @@ export const getCaseRemarks = async (req: Request, res: Response) => {
     const remarks = await CaseRemark.find({ caseNo }).sort({ createdAt: -1 });
     return sendSuccessResponse(res, remarks, "Case remarks fetched successfully");
   } catch (error: any) {
-    console.error("Error fetching case remarks:", error);
+    logger.error({ err: error }, "Error fetching case remarks");
     return sendErrorResponse(res, error.message || "Internal Server Error", 500);
   }
 };
@@ -987,11 +988,11 @@ export const addCaseRemark = async (req: Request, res: Response) => {
 
     const remark = await CaseRemark.create({ caseNo, text: text.trim() });
     await CaseActivity.create({ caseNo, type: "remark_added", message: `Remark added: "${text.trim()}"` }).catch(
-      (err) => console.error("Failed to log case activity:", err)
+      (err) => logger.error({ err: err }, "Failed to log case activity")
     );
     return sendSuccessResponse(res, remark, "Remark added successfully", STATUS_CODES.CREATED);
   } catch (error: any) {
-    console.error("Error adding case remark:", error);
+    logger.error({ err: error }, "Error adding case remark");
     return sendErrorResponse(res, error.message || "Internal Server Error", 500);
   }
 };
@@ -1007,10 +1008,10 @@ export const deleteCaseRemark = async (req: Request, res: Response) => {
       caseNo: remark.caseNo,
       type: "remark_deleted",
       message: `Remark deleted: "${remark.text}"`,
-    }).catch((err) => console.error("Failed to log case activity:", err));
+    }).catch((err) => logger.error({ err: err }, "Failed to log case activity"));
     return sendSuccessResponse(res, {}, "Remark deleted successfully");
   } catch (error: any) {
-    console.error("Error deleting case remark:", error);
+    logger.error({ err: error }, "Error deleting case remark");
     return sendErrorResponse(res, error.message || "Internal Server Error", 500);
   }
 };
@@ -1021,7 +1022,7 @@ export const getCaseActivity = async (req: Request, res: Response) => {
     const activity = await CaseActivity.find({ caseNo }).sort({ createdAt: -1 });
     return sendSuccessResponse(res, activity, "Case activity fetched successfully");
   } catch (error: any) {
-    console.error("Error fetching case activity:", error);
+    logger.error({ err: error }, "Error fetching case activity");
     return sendErrorResponse(res, error.message || "Internal Server Error", 500);
   }
 };
@@ -1057,7 +1058,7 @@ export const transferLedgerBalance = async (req: Request, res: Response) => {
       200
     );
   } catch (error: any) {
-    console.error("Error transferring ledger balance:", error);
+    logger.error({ err: error }, "Error transferring ledger balance");
     return sendErrorResponse(
       res,
       error.message || "Internal Server Error",
@@ -1083,7 +1084,7 @@ export const deleteTransaction = async (req: Request, res: Response) => {
       200
     );
   } catch (error: any) {
-    console.error("Error deleting transaction:", error);
+    logger.error({ err: error }, "Error deleting transaction");
     return sendErrorResponse(
       res,
       error.message || "Internal Server Error",
@@ -1115,7 +1116,7 @@ export const foreclosureLoan = async (req: Request, res: Response) => {
       200
     );
   } catch (error: any) {
-    console.error("Error foreclosing loan:", error);
+    logger.error({ err: error }, "Error foreclosing loan");
     return sendErrorResponse(res, error.message || "Internal Server Error", 500);
   }
 };
@@ -1132,7 +1133,7 @@ export const unforecloseLoan = async (req: Request, res: Response) => {
 
     return sendSuccessResponse(res, { loan: result.loan }, "Foreclosure undone.", 200);
   } catch (error: any) {
-    console.error("Error undoing foreclosure:", error);
+    logger.error({ err: error }, "Error undoing foreclosure");
     return sendErrorResponse(res, error.message || "Internal Server Error", 500);
   }
 };
@@ -1153,7 +1154,7 @@ export const foreclosureLoansBulk = async (req: Request, res: Response) => {
       200
     );
   } catch (error: any) {
-    console.error("Bulk foreclosure error:", error);
+    logger.error({ err: error }, "Bulk foreclosure error");
     return sendErrorResponse(res, error.message || "Internal Server Error", 500);
   }
 };
@@ -1181,7 +1182,7 @@ export const updateLoanDetails = async (req: Request, res: Response) => {
       "Case updated successfully."
     );
   } catch (error: any) {
-    console.error("Error updating case:", error);
+    logger.error({ err: error }, "Error updating case");
     return sendErrorResponse(res, { message: error.message || "Internal Server Error" }, 500);
   }
 };
@@ -1210,7 +1211,7 @@ export const editTransaction = async (req: Request, res: Response) => {
       200
     );
   } catch (error: any) {
-    console.error("Error editing transaction:", error);
+    logger.error({ err: error }, "Error editing transaction");
     return sendErrorResponse(
       res,
       error.message || "Internal Server Error",

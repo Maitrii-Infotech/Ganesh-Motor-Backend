@@ -1,27 +1,33 @@
 import dotenv from "dotenv";
+import { z } from "zod";
 
 dotenv.config();
 
-// Fail fast at boot instead of silently running with an empty DB URI or a
-// guessable JWT secret.
-const REQUIRED = ["MONGO_URI", "JWT_SECRET"] as const;
+// All settings the server reads, checked once at boot. A missing or malformed
+// value stops startup with one clear message instead of failing later.
+const EnvSchema = z.object({
+  NODE_ENV: z.enum(["development", "production", "test"]).default("development"),
+  PORT: z.coerce.number().int().min(1).max(65535).default(6000),
+  MONGO_URI: z.string().trim().min(1, "is required"),
+  JWT_SECRET: z.string().trim().min(1, "is required"),
+  JWT_EXPIRES_IN: z.string().trim().min(1).default("7d"),
+  LOG_LEVEL: z.enum(["fatal", "error", "warn", "info", "debug", "trace", "silent"]).default("info"),
+});
 
-const missing = REQUIRED.filter((key) => !process.env[key]?.trim());
-if (missing.length) {
-  throw new Error(
-    `Missing required environment variable(s): ${missing.join(", ")}. ` +
-      "Set them in .env before starting the server."
-  );
+const parsed = EnvSchema.safeParse(process.env);
+if (!parsed.success) {
+  const problems = parsed.error.issues
+    .map((i) => `${i.path.join(".")} ${i.message}`)
+    .join("; ");
+  throw new Error(`Invalid environment: ${problems}. Fix .env before starting the server.`);
 }
 
-if ((process.env.JWT_SECRET as string).length < 32) {
+export const env = parsed.data;
+export const isProd = env.NODE_ENV === "production";
+
+if (env.JWT_SECRET.length < 32) {
+  // eslint-disable-next-line no-console -- logger depends on env; warn directly
   console.warn(
     "[security] JWT_SECRET is shorter than 32 characters; use a long random value in production."
   );
 }
-
-export const env = {
-  MONGO_URI: process.env.MONGO_URI as string,
-  JWT_SECRET: process.env.JWT_SECRET as string,
-  JWT_EXPIRES_IN: process.env.JWT_EXPIRES_IN?.trim() || "7d",
-};

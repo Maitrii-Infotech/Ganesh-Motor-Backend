@@ -1,3 +1,4 @@
+import { logger } from "../lib/logger";
 import mongoose from "mongoose";
 import { env } from "./env";
 import dns from "dns";
@@ -10,9 +11,9 @@ export const connectDB = async (): Promise<void> => {
   if (mongoose.connection.readyState >= 1) return;
   try {
     await mongoose.connect(env.MONGO_URI);
-    console.log("MongoDB Connected");
+    logger.info("MongoDB Connected");
   } catch (err) {
-    console.error("MongoDB Connection Error:", err);
+    logger.error({ err: err }, "MongoDB Connection Error");
     throw err;
   }
 };

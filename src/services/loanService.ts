@@ -1,3 +1,4 @@
+import { logger } from "../lib/logger";
 import mongoose from "mongoose";
 import { Loan, ILoan } from "../models/loanModel";
 import { LoanSchedule } from "../models/LoanSchedule";
@@ -625,7 +626,7 @@ const runDueInstallments = async (): Promise<DueInstallmentsResult> => {
         return loan ? sweepLedger(loan, "daily auto-settlement") : 0;
       });
     } catch (err) {
-      console.error(`Daily settlement failed for case ${caseNo}:`, err);
+      logger.error({ err, caseNo }, "Daily settlement failed");
     }
   }
 

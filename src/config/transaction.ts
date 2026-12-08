@@ -1,3 +1,4 @@
+import { logger } from "../lib/logger";
 import mongoose from "mongoose";
 import { AsyncLocalStorage } from "async_hooks";
 
@@ -20,7 +21,7 @@ export const transactionsSupported = (): Promise<boolean> => {
       const hello = await db.admin().command({ hello: 1 });
       const supported = Boolean(hello.setName) || hello.msg === "isdbgrid";
       if (!supported) {
-        console.warn(
+        logger.warn(
           "[db] Standalone MongoDB detected: multi-document transactions are OFF. " +
             "Money operations are not atomic in this mode (use a replica set outside local dev)."
         );

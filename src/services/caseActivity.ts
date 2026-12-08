@@ -1,3 +1,4 @@
+import { logger } from "../lib/logger";
 import CaseActivity from "../models/CaseActivity";
 import { isInTransaction } from "../config/transaction";
 
@@ -20,7 +21,7 @@ export const logCaseActivities = async (entries: CaseActivityEntry[]) => {
     await CaseActivity.insertMany(entries);
   } catch (err) {
     if (isInTransaction()) throw err;
-    console.error("Failed to log case activity:", err);
+    logger.error({ err: err }, "Failed to log case activity");
   }
 };
 

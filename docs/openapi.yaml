@@ -1,0 +1,318 @@
+openapi: 3.0.3
+info:
+  title: Ganesh Motor LMS API
+  version: "1.0"
+  description: |
+    Read API (`/api/v1`) used by the new screens, plus login and service checks.
+    Older `/api/*` endpoints still exist for the classic screens and uploads; they
+    are not described here.
+
+    All `/api` routes need `Authorization: Bearer <token>` from `POST /api/auth/login`.
+    Every response carries an `X-Request-Id` header; quote it when reporting a problem.
+    Responses are gzip-compressed when the client accepts it.
+servers:
+  - url: /
+security:
+  - bearerAuth: []
+
+paths:
+  /health:
+    get:
+      summary: Liveness (process is up)
+      security: []
+      responses:
+        "200":
+          description: Up
+          content:
+            application/json:
+              schema: { type: object, properties: { status: { type: string, example: ok }, uptimeSeconds: { type: integer } } }
+  /ready:
+    get:
+      summary: Readiness (database answers a ping)
+      security: []
+      responses:
+        "200": { description: Ready }
+        "503": { description: Database unreachable }
+
+  /api/auth/login:
+    post:
+      summary: Log in and get a token (valid 7 days)
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties: { email: { type: string, format: email }, password: { type: string } }
+      responses:
+        "200":
+          description: Logged in
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message: { type: string }
+                  token: { type: string }
+                  user: { type: object, properties: { name: { type: string }, email: { type: string } } }
+        "401": { description: Wrong email or password }
+        "429": { description: Too many login attempts }
+
+  /api/v1/loans:
+    get:
+      summary: List loans (paged, filtered, sorted)
+      parameters:
+        - name: status
+          in: query
+          description: "pending = active, expired = matured with dues, paid = closed"
+          schema: { type: string, enum: [pending, expired, paid, foreclosed, all], default: pending }
+        - name: dealer
+          in: query
+          description: "Case-number prefix: MG Ganesh, MC Chirag, MGreen Green Wings"
+          schema: { type: string, enum: [MG, MC, MGreen] }
+        - name: q
+          in: query
+          description: Case number (prefix) or customer name (contains)
+          schema: { type: string }
+        - name: umrn
+          in: query
+          description: Has a NACH mandate (UMRN) or not
+          schema: { type: string, enum: ["yes", "no"] }
+        - name: sort
+          in: query
+          description: "caseNo, name, loanAmount, startDate, principalOutstanding, ledgerBalance, dueCount, dueAmount, nextDueDate; prefix '-' for descending"
+          schema: { type: string, default: caseNo }
+        - $ref: "#/components/parameters/page"
+        - name: limit
+          in: query
+          schema: { type: integer, default: 50, maximum: 200 }
+      responses:
+        "200":
+          description: One page of loans
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success: { type: boolean }
+                  data: { type: array, items: { $ref: "#/components/schemas/LoanSummary" } }
+                  meta: { $ref: "#/components/schemas/PageMeta" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+
+  /api/v1/loans/case-numbers:
+    get:
+      summary: Every case number (for checking uploads and forms)
+      responses:
+        "200":
+          description: Case numbers
+          content:
+            application/json:
+              schema: { type: object, properties: { success: { type: boolean }, data: { type: array, items: { type: string } } } }
+
+  /api/v1/loans/{caseNo}:
+    get:
+      summary: One loan with vehicle, bank, KYC and foreclosure details
+      parameters: [{ $ref: "#/components/parameters/caseNo" }]
+      responses:
+        "200":
+          description: Loan
+          content:
+            application/json:
+              schema: { type: object, properties: { success: { type: boolean }, data: { $ref: "#/components/schemas/LoanDetail" } } }
+        "404": { description: No loan with this case number }
+
+  /api/v1/loans/{caseNo}/installments:
+    get:
+      summary: EMI schedule of one loan
+      parameters: [{ $ref: "#/components/parameters/caseNo" }]
+      responses:
+        "200":
+          description: Installments in due-date order
+          content:
+            application/json:
+              schema: { type: object, properties: { success: { type: boolean }, data: { type: array, items: { $ref: "#/components/schemas/Installment" } } } }
+
+  /api/v1/transactions:
+    get:
+      summary: Payments and ledger entries, newest first
+      parameters:
+        - name: caseNo
+          in: query
+          description: Only this case
+          schema: { type: string }
+        - $ref: "#/components/parameters/page"
+        - name: limit
+          in: query
+          schema: { type: integer, default: 50, maximum: 500 }
+      responses:
+        "200":
+          description: One page of transactions
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success: { type: boolean }
+                  data: { type: array, items: { $ref: "#/components/schemas/Transaction" } }
+                  meta: { $ref: "#/components/schemas/PageMeta" }
+
+  /api/v1/dashboard:
+    get:
+      summary: Portfolio and collection figures for the dashboard
+      description: |
+        Loan counts by status, principal outstanding of open loans, overdue loans and amount,
+        unapplied ledger balance, this month's demand / received / efficiency (received ÷ demand),
+        EMIs due today, 12 months of collections (transfers excluded, IST months) and open loans by dealer.
+      responses:
+        "200":
+          description: Figures
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success: { type: boolean }
+                  data:
+                    type: object
+                    properties:
+                      loans: { type: object, additionalProperties: { type: integer } }
+                      principalOutstanding: { type: number }
+                      overdue: { type: object, properties: { loans: { type: integer }, amount: { type: number } } }
+                      unappliedBalance: { type: number }
+                      thisMonth:
+                        type: object
+                        properties:
+                          installments: { type: integer }
+                          paidInstallments: { type: integer }
+                          demand: { type: number }
+                          settled: { type: number }
+                          received: { type: number }
+                          efficiency: { type: number, nullable: true }
+                      dueToday: { type: object, properties: { installments: { type: integer }, amount: { type: number } } }
+                      collections:
+                        type: array
+                        items: { type: object, properties: { month: { type: string, example: "2026-12" }, amount: { type: number }, count: { type: integer } } }
+                      dealers:
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            dealer: { type: string }
+                            loans: { type: integer }
+                            principalOutstanding: { type: number }
+                            dueAmount: { type: number }
+
+components:
+  securitySchemes:
+    bearerAuth: { type: http, scheme: bearer, bearerFormat: JWT }
+  parameters:
+    page: { name: page, in: query, schema: { type: integer, default: 1, minimum: 1 } }
+    caseNo: { name: caseNo, in: path, required: true, schema: { type: string, example: MG00517 } }
+  responses:
+    BadRequest:
+      description: Invalid query value
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+  schemas:
+    Error:
+      type: object
+      properties: { success: { type: boolean, example: false }, message: { type: string }, requestId: { type: string } }
+    PageMeta:
+      type: object
+      properties: { page: { type: integer }, limit: { type: integer }, total: { type: integer } }
+    LoanSummary:
+      type: object
+      properties:
+        caseNo: { type: string }
+        name: { type: string }
+        contactNo: { type: array, items: { oneOf: [{ type: string }, { type: number }] } }
+        loanAmount: { type: number }
+        tenure: { type: integer, description: Months }
+        annualInterest: { type: number, description: Percent }
+        startDate: { type: string, format: date-time, nullable: true }
+        emiDate: { type: string, format: date-time, nullable: true }
+        umrn: { type: string, nullable: true }
+        status: { type: string, enum: [active, foreclosed] }
+        lifecycleStatus: { type: string, enum: [ACTIVE, MATURED_OVERDUE, CLOSED, FORECLOSED], nullable: true }
+        principalOutstanding: { type: number }
+        futureUnearnedInterest: { type: number }
+        ledgerBalance: { type: number, description: Money received but not yet applied to EMIs }
+        emiAmount: { type: number }
+        dueCount: { type: integer, description: Unpaid EMIs already due }
+        dueAmount: { type: number }
+        paidCount: { type: integer }
+        excessAmount: { type: number, description: Ledger balance above what is due }
+        nextDueDate: { type: string, format: date-time, nullable: true, description: Oldest unpaid EMI }
+    LoanDetail:
+      allOf:
+        - $ref: "#/components/schemas/LoanSummary"
+        - type: object
+          properties:
+            address: { type: string, nullable: true }
+            vehicle:
+              type: object
+              properties:
+                chassisNo: { type: string, nullable: true }
+                engineNo: { type: string, nullable: true }
+                category: { type: string, nullable: true }
+                make: { type: string, nullable: true }
+                model: { type: string, nullable: true }
+                yearOfMake: { type: integer, nullable: true }
+                billValue: { type: number, nullable: true }
+                rcNo: { type: string, nullable: true }
+                purpose: { type: string, nullable: true }
+            bank:
+              type: object
+              properties:
+                bankName: { type: string, nullable: true }
+                bankAccountNo: { type: string, nullable: true }
+                ifscCode: { type: string, nullable: true }
+                accountType: { type: string, nullable: true }
+                bankBranch: { type: string, nullable: true }
+            kyc:
+              type: object
+              properties:
+                aadhaarNo: { type: string, nullable: true }
+                panNo: { type: string, nullable: true }
+                voterId: { type: string, nullable: true }
+                rationCardNo: { type: string, nullable: true }
+            foreclosure:
+              type: object
+              nullable: true
+              properties:
+                date: { type: string, format: date-time, nullable: true }
+                amount: { type: number }
+                charges: { type: number }
+                transactionId: { type: string, nullable: true }
+    Installment:
+      type: object
+      properties:
+        id: { type: string }
+        voucherId: { type: string, nullable: true }
+        voucherDate: { type: string, format: date-time, nullable: true, description: Due date }
+        emi: { type: number }
+        interestAmount: { type: number }
+        principalReduction: { type: number }
+        principalDue: { type: number }
+        futureUnearnedInterest: { type: number }
+        paidAmount: { type: number }
+        status: { type: string, nullable: true }
+    Transaction:
+      type: object
+      properties:
+        id: { type: string }
+        caseNo: { type: string, nullable: true }
+        date: { type: string, format: date-time, nullable: true }
+        amount: { type: number }
+        otherCharges: { type: number }
+        paymentMode: { type: string, nullable: true }
+        status: { type: string, nullable: true }
+        remarks: { type: string, nullable: true }
+        narration: { type: string, nullable: true }
+        umrn: { type: string, nullable: true }
+        beneficiaryName: { type: string, nullable: true }
+        reference: { type: string, nullable: true }
+        voucherId: { type: string, nullable: true }

@@ -1,3 +1,4 @@
+import { logger } from "../lib/logger";
 import { Request, Response } from "express";
 import jwt from "jsonwebtoken";
 import { User } from "../models/userModel";
@@ -42,7 +43,7 @@ export const loginUser = async (req: Request, res: Response) => {
       user: { name: user.name, email: user.email }
     });
   } catch (error) {
-    console.error("Login error:", error);
+    logger.error({ err: error }, "Login error");
     res.status(500).json({ message: "Server error" });
   }
 };
@@ -79,7 +80,7 @@ export const verifyPassword = async (req: Request, res: Response) => {
 
     res.status(200).json({ message: "Password verified successfully" });
   } catch (error) {
-    console.error("Password verification error:", error);
+    logger.error({ err: error }, "Password verification error");
     res.status(500).json({ message: "Server error" });
   }
 };
@@ -137,7 +138,7 @@ export const changePassword = async (req: Request, res: Response) => {
 
     res.status(200).json({ message: "Password changed successfully" });
   } catch (error) {
-    console.error("Change password error:", error);
+    logger.error({ err: error }, "Change password error");
     res.status(500).json({ message: "Server error" });
   }
 };

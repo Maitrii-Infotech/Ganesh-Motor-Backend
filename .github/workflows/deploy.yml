@@ -20,6 +20,7 @@ jobs:
             cd /var/www/ganesh-motor-backend
             git pull origin main
             cat > .env << EOF
+            NODE_ENV=production
             PORT=$PORT
             MONGO_URI=$MONGO_URI
             JWT_SECRET=$JWT_SECRET

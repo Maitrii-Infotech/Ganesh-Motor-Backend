@@ -1,3 +1,4 @@
+import { logger } from "../lib/logger";
 import { Router, Request, Response } from "express";
 import { Loan } from "../models/loanModel";
 import { LoanSchedule } from "../models/LoanSchedule";
@@ -52,7 +53,7 @@ const send = async (res: Response, fn: () => Promise<unknown>): Promise<void> =>
       res.status(400).json({ success: false, message: err.message });
       return;
     }
-    console.error("v1 error:", err);
+    logger.error({ err: err }, "v1 error");
     res.status(500).json({ success: false, message: "Internal server error" });
   }
 };

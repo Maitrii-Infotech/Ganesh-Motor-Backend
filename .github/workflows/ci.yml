@@ -1,0 +1,37 @@
+name: CI
+
+# Runs on every pull request and on pushes to any branch. Does not deploy;
+# deploy.yml still deploys pushes to main.
+on:
+  pull_request:
+  push:
+    branches-ignore: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # Placeholder values so config validation passes; tests never connect.
+      MONGO_URI: mongodb://127.0.0.1:27017/ci-placeholder
+      JWT_SECRET: ci-placeholder-secret-not-used-for-anything-real
+      NODE_ENV: test
+      LOG_LEVEL: silent
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Unit tests
+        run: npm test
+      - name: Build
+        run: npm run build
