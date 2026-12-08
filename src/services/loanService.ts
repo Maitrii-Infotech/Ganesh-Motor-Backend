@@ -112,6 +112,25 @@ export const generateLoanSchedule = (loan: any) => {
 };
 
 
+/** What processUmrnFile would do with these rows, without writing. */
+export const previewUmrnFile = async (rows: { caseNo: string; umrnNo: string }[]) => {
+  const usable = rows.filter((r) => r.caseNo && r.umrnNo);
+  const loans = await Loan.find({ caseNo: { $in: usable.map((r) => r.caseNo) } }, { caseNo: 1, name: 1, umrnNo: 1 }).lean();
+  const byCase = new Map(loans.map((l) => [l.caseNo, l]));
+  const set: { caseNo: string; name: string; umrnNo: string }[] = [];
+  const replace: { caseNo: string; name: string; oldUmrn: string; umrnNo: string }[] = [];
+  const unchanged: string[] = [];
+  const notFound: string[] = [];
+  for (const r of usable) {
+    const loan = byCase.get(r.caseNo);
+    if (!loan) notFound.push(r.caseNo);
+    else if (!loan.umrnNo) set.push({ caseNo: r.caseNo, name: loan.name, umrnNo: r.umrnNo });
+    else if (loan.umrnNo === r.umrnNo) unchanged.push(r.caseNo);
+    else replace.push({ caseNo: r.caseNo, name: loan.name, oldUmrn: String(loan.umrnNo), umrnNo: r.umrnNo });
+  }
+  return { dryRun: true, totalRows: rows.length, skippedBlank: rows.length - usable.length, set, replace, unchanged, notFound };
+};
+
 export const processUmrnFile = async (
   rows: { caseNo: string; umrnNo: string }[]
 ) => {

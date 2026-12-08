@@ -287,6 +287,23 @@ export const uploadLoansCSV = async (req: Request, res: Response) => {
       });
     }
 
+    // ?dryRun=1: run the same parsing and checks, plus "already exists" and
+    // in-file duplicates, and report what an import would do. Writes nothing.
+    if (req.query.dryRun === "1") {
+      const existing = new Set(
+        (await Loan.find({ caseNo: { $in: loans.map((l) => l.caseNo) } }, { caseNo: 1 }).lean()).map((l) => l.caseNo)
+      );
+      const seen = new Set<string>();
+      const valid: any[] = [];
+      for (const l of loans) {
+        if (existing.has(l.caseNo)) failed.push({ caseNo: l.caseNo, error: "Case number already exists" });
+        else if (seen.has(l.caseNo)) failed.push({ caseNo: l.caseNo, error: "Case number appears twice in this file" });
+        else valid.push({ caseNo: l.caseNo, name: l.name, loanAmount: l.loanAmount, tenure: l.tenure, annualInterest: l.annualInterest });
+        seen.add(l.caseNo);
+      }
+      return sendSuccessResponse(res, { dryRun: true, valid, failed }, "File checked", 200);
+    }
+
     const inserted: any[] = [];
     for (const data of loans) {
       try {
@@ -328,8 +345,8 @@ export const uploadUmrnFile = async (req: Request, res: Response) => {
           .pipe(csv())
           .on("data", (data) => {
             results.push({
-              caseNo: String(data.caseNo)?.trim(),
-              umrnNo: String(data["UMRN No"])?.trim(),
+              caseNo: String(data.caseNo || data["Case No"] || "").trim(),
+              umrnNo: String(data["UMRN No"] || data.umrnNo || "").trim(),
             });
           })
           .on("end", resolve)
@@ -337,6 +354,9 @@ export const uploadUmrnFile = async (req: Request, res: Response) => {
       });
     }
 
+    if (req.query.dryRun === "1") {
+      return sendSuccessResponse(res, await loanService.previewUmrnFile(results), "File checked", 200);
+    }
     const summary = await loanService.processUmrnFile(results);
     sendSuccessResponse(res, summary, "File processed successfully", 200);
   } catch (error: any) {

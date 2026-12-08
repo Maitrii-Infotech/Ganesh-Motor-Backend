@@ -112,6 +112,15 @@ router.get("/loans", (req, res) =>
   })
 );
 
+// Every case number (a few KB), for "does this case exist?" checks in
+// forms and import previews. Declared before /loans/:caseNo.
+router.get("/loans/case-numbers", (_req, res) =>
+  send(res, async () => {
+    const rows = await Loan.find({}, { caseNo: 1, _id: 0 }).sort({ caseNo: 1 }).lean();
+    return { success: true, data: rows.map((r) => r.caseNo) };
+  })
+);
+
 router.get("/loans/:caseNo", (req, res) =>
   send(res, async () => {
     await ensureLoanStats();
