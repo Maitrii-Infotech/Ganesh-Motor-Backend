@@ -10,7 +10,8 @@ import CaseRemark from "../models/CaseRemark";
 import { acquireJobLock, releaseJobLock } from "../models/JobLock";
 import { runInTransaction } from "../config/transaction";
 import { logCaseActivity } from "./caseActivity";
-import { endOfToday, rollbackEmis, sweepLedger } from "./ledgerEngine";
+import { applyEmi, countSettleable, endOfToday, rollbackEmis, sweepLedger } from "./ledgerEngine";
+import { addIstMonths, isYmd, istDayEnd, istDayStart, istYmd } from "../lib/dates";
 import { ensureLoanStats, refreshLoanStats } from "./loanStats";
 
 const createLoanImpl = async (loanData: ILoan): Promise<ILoan> => {
@@ -213,6 +214,18 @@ interface LoanFilter {
 // Motor, MGreen = Green Wings. A plain ^MG match would also catch every
 // MGreen case, so a prefix only matches when a digit comes right after it.
 export const escapeRegex = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+// Case numbers are padded inconsistently (MG14, MG014, MG0014 all occur), so
+// a case-no search ignores leading zeros: "MG14" or "mg0014" find MG14,
+// MG0014, MG148, ... Other text is matched from the start, escaped.
+export const caseNoSearchRegex = (term: string): string => {
+  const t = term.trim();
+  const m = /^([A-Za-z]+)0*(\d+)$/.exec(t);
+  return m ? `^${escapeRegex(m[1])}0*${m[2]}` : `^${escapeRegex(t)}`;
+};
+
+// Natural order for case numbers: MG9 < MG14 < MG00440 < MG004266.
+export const CASE_NO_COLLATION = { locale: "en", numericOrdering: true } as const;
+
 export const casePrefixQuery = (prefix: string) => ({
   $regex: `^${escapeRegex(prefix.trim())}\\d`,
   $options: "i",
@@ -223,7 +236,7 @@ export const filterLoans = async (filters: LoanFilter) => {
 
   if (filters.caseNo) {
     // Partial match (case-insensitive); input is escaped, never run as a regex.
-    query.caseNo = { $regex: escapeRegex(filters.caseNo), $options: "i" };
+    query.caseNo = { $regex: caseNoSearchRegex(filters.caseNo), $options: "i" };
   }
 
   if (filters.name) {
@@ -231,7 +244,8 @@ export const filterLoans = async (filters: LoanFilter) => {
   }
 
   if (filters.prefix) {
-    query.caseNo = casePrefixQuery(filters.prefix);
+    // Combined with any case-no search rather than replacing it.
+    query.$and = [{ caseNo: casePrefixQuery(filters.prefix) }];
   }
 
   return Loan.find(query, LIST_PROJECTION).lean();
@@ -265,7 +279,7 @@ export const getLedgerLoans = async (filters: LedgerFilter): Promise<any[]> => {
   }
 
   if (filters.caseNo) {
-    query.caseNo = { $regex: escapeRegex(filters.caseNo), $options: "i" };
+    query.caseNo = { $regex: caseNoSearchRegex(filters.caseNo), $options: "i" };
   }
 
   if (filters.name) {
@@ -273,7 +287,8 @@ export const getLedgerLoans = async (filters: LedgerFilter): Promise<any[]> => {
   }
 
   if (filters.prefix) {
-    query.caseNo = casePrefixQuery(filters.prefix);
+    // Combined with any case-no search rather than replacing it.
+    query.$and = [{ caseNo: casePrefixQuery(filters.prefix) }];
   }
 
   const loans = await Loan.find(query, LIST_PROJECTION).lean();
@@ -348,14 +363,14 @@ export const filterLoanSchedule = async (
 ) => {
   const filter: { [key: string]: any } = {
     "loanSchedules.voucherDate": {
-      $gte: new Date(startDate),
-      $lte: new Date(endDate),
+      $gte: istDayStart(startDate),
+      $lte: istDayEnd(endDate),
     },
   };
 
   // CaseNo prefix filter (e.g., MG..., MC...)
   if (caseNo) {
-    filter["caseNo"] = { $regex: `^${caseNo}`, $options: "i" };
+    filter["caseNo"] = { $regex: caseNoSearchRegex(caseNo), $options: "i" };
   }
 
   const result = await Loan.aggregate([
@@ -430,13 +445,12 @@ export const generateLoanCSV = async (
 ): Promise<string> => {
   const matchFilter: any = {
     "loanSchedules.voucherDate": {
-      $gte: new Date(startDate),
-      $lte: new Date(endDate),
+      $gte: istDayStart(startDate),
+      $lte: istDayEnd(endDate),
     },
   };
   if (caseNo) {
-    const escaped = caseNo.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    matchFilter.caseNo = { $regex: `^${escaped}`, $options: "i" };
+    matchFilter.caseNo = { $regex: caseNoSearchRegex(caseNo), $options: "i" };
   }
   const loans = await Loan.aggregate([
     {
@@ -1063,9 +1077,9 @@ const editTransactionImpl = async (
   return { success: true, ledgerBalance: loan.ledgerBalance };
 };
 
-// Fields a user may edit on an existing case. Loan terms (amount, tenure,
-// interest, start/EMI dates) are deliberately excluded: changing them would
-// have to regenerate the EMI schedule, including installments already Paid.
+// Fields a user may edit on an existing case. Start date, EMI start date and
+// tenure are handled separately (planTermChange / rebuildSchedule) because
+// they regenerate the EMI schedule. Amount and interest are not editable.
 const EDITABLE_FIELDS: { key: string; label: string; sensitive?: boolean }[] = [
   { key: "name", label: "Name" },
   { key: "address", label: "Address" },
@@ -1132,6 +1146,101 @@ const displayField = (key: string, value: any, sensitive?: boolean): string => {
   return sensitive ? maskValue(s) : s;
 };
 
+// ---- loan terms: start date, EMI start date, tenure ----------------------
+// The end date is not stored: it is the last EMI, EMI start + (tenure - 1)
+// months, so the UI edits it through the tenure.
+
+interface TermPlan {
+  startYmd: string;
+  emiYmd: string;
+  tenure: number;
+  rebuild: boolean; // EMI start or tenure changed: the schedule is regenerated
+  changes: string[];
+}
+
+const planTermChange = (loan: any, updates: Record<string, any>): { error?: string; plan?: TermPlan } => {
+  const given = (k: string) => updates[k] !== undefined && updates[k] !== null && String(updates[k]).trim() !== "";
+  if (!given("startDate") && !given("emiDate") && !given("tenure")) return {};
+
+  const oldStart = loan.startDate ? istYmd(new Date(loan.startDate)) : "";
+  const oldEmi = loan.emiDate ? istYmd(new Date(loan.emiDate)) : "";
+  const startYmd = given("startDate") ? String(updates.startDate).trim() : oldStart;
+  const emiYmd = given("emiDate") ? String(updates.emiDate).trim() : oldEmi;
+  const tenure = given("tenure") ? Number(String(updates.tenure).trim()) : Number(loan.tenure);
+
+  if (!isYmd(startYmd)) return { error: "Start date must be a valid date." };
+  if (!isYmd(emiYmd)) return { error: "EMI start date must be a valid date." };
+  if (!Number.isInteger(tenure) || tenure < 1 || tenure > 360) {
+    return { error: "Tenure must be a whole number of months from 1 to 360." };
+  }
+  if (emiYmd < startYmd) return { error: "EMI start date can't be before the loan start date." };
+
+  const changes: string[] = [];
+  if (startYmd !== oldStart) changes.push(`Start date: ${oldStart || "—"} → ${startYmd}`);
+  if (emiYmd !== oldEmi) changes.push(`EMI start date: ${oldEmi || "—"} → ${emiYmd}`);
+  if (tenure !== Number(loan.tenure)) changes.push(`Tenure: ${loan.tenure} → ${tenure} months`);
+  if (!changes.length) return {};
+
+  const rebuild = emiYmd !== oldEmi || tenure !== Number(loan.tenure);
+  if (rebuild && loan.status === "foreclosed") {
+    return { error: "This case is foreclosed. Undo the foreclosure before changing its EMI dates or tenure." };
+  }
+  return { plan: { startYmd, emiYmd, tenure, rebuild, changes } };
+};
+
+/**
+ * Regenerates the EMI schedule from the loan's current terms. Every EMI paid
+ * so far goes back to the ledger, then the ledger pays the new schedule's
+ * Due EMIs oldest first, exactly as a payment would. Money is never lost:
+ * what the new schedule can't use stays in the ledger balance.
+ * Returns a summary line for the timeline. Call inside runInTransaction.
+ */
+const rebuildSchedule = async (loan: any): Promise<string> => {
+  const old = await LoanSchedule.find({ caseNo: loan.caseNo });
+  const paidBefore = old.filter((s) => s.status === "Paid");
+  const returned = paidBefore.reduce((sum, s) => sum + (s.paidAmount || s.emi || 0), 0);
+
+  // generateLoanSchedule dates by the server's clock; date the rows by the
+  // Indian calendar instead so the result doesn't depend on the server's TZ.
+  const rows = generateLoanSchedule(loan);
+  const todayEnd = istDayEnd(istYmd(new Date()));
+  rows.forEach((row, i) => {
+    row.voucherDate = addIstMonths(loan.emiDate, i);
+    row.status = row.voucherDate <= todayEnd ? "Due" : "Pending";
+  });
+
+  await LoanSchedule.deleteMany({ caseNo: loan.caseNo });
+  const inserted = await LoanSchedule.insertMany(rows);
+  loan.loanScheduleIds = inserted.map((d) => d._id.toString());
+
+  let balances = {
+    ledgerBalance: (loan.ledgerBalance ?? 0) + returned,
+    principalOutstands: Math.round(loan.loanAmount),
+    futureUnearnedInterest: rows.reduce((sum, r) => sum + r.interestAmt, 0),
+  };
+  const due = inserted
+    .filter((s) => s.status === "Due")
+    .sort((a, b) => new Date(a.voucherDate as any).getTime() - new Date(b.voucherDate as any).getTime());
+  const toSettle = due.slice(0, countSettleable(balances.ledgerBalance, due));
+  for (const s of toSettle) {
+    balances = applyEmi(balances, s);
+    s.status = "Paid";
+    s.paidAmount = s.emi ?? 0;
+  }
+  if (toSettle.length) await LoanSchedule.bulkSave(toSettle);
+  loan.ledgerBalance = balances.ledgerBalance;
+  loan.principalOutstands = balances.principalOutstands;
+  loan.futureUnearnedInterest = balances.futureUnearnedInterest;
+  await loan.save();
+
+  return (
+    `EMI schedule rebuilt: ${rows.length} EMIs of ₹${rows[0]?.emi ?? 0}, ` +
+    `last EMI ${rows.length ? istYmd(rows[rows.length - 1].voucherDate) : "—"}. ` +
+    `${paidBefore.length} paid EMI(s) (₹${returned}) returned to the ledger, ` +
+    `${toSettle.length} EMI(s) paid again from it; ledger balance now ₹${balances.ledgerBalance}`
+  );
+};
+
 const updateLoanDetailsImpl = async (
   caseNo: string,
   updates: Record<string, any>,
@@ -1183,7 +1292,11 @@ const updateLoanDetailsImpl = async (
     }
   }
 
-  if (changes.length === 0 && newCaseNo === oldCaseNo) {
+  const terms = planTermChange(loan, updates);
+  if (terms.error) return { success: false, message: terms.error };
+  const termPlan = terms.plan;
+
+  if (changes.length === 0 && newCaseNo === oldCaseNo && !termPlan) {
     return { success: false, message: "Nothing changed." };
   }
 
@@ -1218,6 +1331,20 @@ const updateLoanDetailsImpl = async (
       "case_edited",
       `Case details edited — ${changes.join("; ")}${reason ? ` — Reason: ${reason}` : ""}`
     );
+  }
+
+  if (termPlan) {
+    loan.startDate = istDayStart(termPlan.startYmd);
+    loan.emiDate = istDayStart(termPlan.emiYmd);
+    loan.tenure = termPlan.tenure;
+    await loan.save();
+    const summary = termPlan.rebuild ? await rebuildSchedule(loan) : "";
+    await logCaseActivity(
+      newCaseNo,
+      "loan_terms_changed",
+      `Loan terms changed — ${termPlan.changes.join("; ")}${summary ? `. ${summary}` : ""}${reason ? ` — Reason: ${reason}` : ""}`
+    );
+    changes.push(...termPlan.changes);
   }
 
   if (newCaseNo !== oldCaseNo) {

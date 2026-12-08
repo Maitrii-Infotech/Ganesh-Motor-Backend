@@ -4,7 +4,7 @@ import { Loan } from "../models/loanModel";
 import { LoanSchedule } from "../models/LoanSchedule";
 import Transaction from "../models/Transaction";
 import { ensureLoanStats } from "../services/loanStats";
-import { casePrefixQuery, escapeRegex } from "../services/loanService";
+import { CASE_NO_COLLATION, caseNoSearchRegex, casePrefixQuery, escapeRegex } from "../services/loanService";
 import { resolveCasePrefix } from "../services/masterExportService";
 import { toInstallmentDto, toLoanDetailDto, toLoanSummaryDto, toTransactionDto } from "./dto";
 
@@ -82,7 +82,7 @@ router.get("/loans", (req, res) =>
       const rx = escapeRegex(term);
       and.push({
         $or: [
-          { caseNo: { $regex: `^${rx}`, $options: "i" } },
+          { caseNo: { $regex: caseNoSearchRegex(term), $options: "i" } },
           { name: { $regex: rx, $options: "i" } },
         ],
       });
@@ -104,6 +104,7 @@ router.get("/loans", (req, res) =>
     const [rows, total] = await Promise.all([
       Loan.find(filter, LIST_PROJECTION)
         .sort({ [sortField]: desc ? -1 : 1, _id: 1 })
+        .collation(CASE_NO_COLLATION)
         .skip(skip)
         .limit(limit)
         .lean(),

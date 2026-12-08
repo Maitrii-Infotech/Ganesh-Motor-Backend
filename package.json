@@ -9,7 +9,7 @@
     "typecheck": "tsc --noEmit",
     "start": "node dist/index.js",
     "register-user": "ts-node src/scripts/registerUser.ts",
-    "test": "node -r ts-node/register --test src/services/ledgerEngine.test.ts src/services/loanStats.test.ts"
+    "test": "node -r ts-node/register --test src/services/ledgerEngine.test.ts src/services/loanStats.test.ts src/lib/dates.test.ts"
   },
   "keywords": [],
   "author": "",
