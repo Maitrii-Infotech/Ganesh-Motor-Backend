@@ -1,11 +1,19 @@
+import { env } from "./config/env";
 import express from "express";
 import mongoose from "mongoose";
 import loanRoutes from "./routes/loanRoutes";
+import v1Routes from "./v1/routes";
 import userloginroutes from "./routes/userRoutes"
 import verifyRoutes from "./routes/verifyRoutes"
 import cors from "cors";
 import { requireAuth } from "./middlewares/requireAuth";
 const app = express();
+
+// Behind one reverse proxy (nginx on the VPS): makes req.ip the client's
+// address for login rate limiting.
+app.set("trust proxy", 1);
+app.disable("x-powered-by");
+
 // Middleware
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
@@ -32,7 +40,7 @@ app.use("/api", requireAuth);
 app.use("/api", async (_req: any, res: any, next: any) => {
   if (mongoose.connection.readyState >= 1) return next();
   try {
-    await mongoose.connect(process.env.MONGO_URI || "", {
+    await mongoose.connect(env.MONGO_URI, {
       serverSelectionTimeoutMS: 30000,
     });
     next();
@@ -43,6 +51,7 @@ app.use("/api", async (_req: any, res: any, next: any) => {
 });
 
 // Routes
+app.use("/api/v1", v1Routes);
 app.use("/api", loanRoutes);
 app.use("/api/auth", userloginroutes );
 app.use("/api/verify", verifyRoutes );

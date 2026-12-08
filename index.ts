@@ -1,10 +1,8 @@
-import dotenv from "dotenv";
+import "./src/config/env"; // loads .env and validates required vars first
 import app from "./src/app";
 import { connectDB } from "./src/config/db";
 import cron from "node-cron";
 import { processDueInstallments } from "./src/services/loanService";
-
-dotenv.config();
 
 connectDB().then(() => {
   // Run once on startup to catch any missed promotions

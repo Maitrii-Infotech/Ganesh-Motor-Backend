@@ -45,4 +45,7 @@ const transactionSchema = new Schema<ITransaction>(
   { timestamps: true }
 );
 
+transactionSchema.index({ caseNo: 1, date: -1 });
+transactionSchema.index({ linkedTransactionId: 1 }, { sparse: true });
+
 export default model<ITransaction>("Transaction", transactionSchema);

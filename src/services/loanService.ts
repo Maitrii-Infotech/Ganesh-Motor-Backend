@@ -6,41 +6,13 @@ import { v4 as uuidv4 } from "uuid";
 import Transaction from "../models/Transaction";
 import CaseActivity from "../models/CaseActivity";
 import CaseRemark from "../models/CaseRemark";
+import { acquireJobLock, releaseJobLock } from "../models/JobLock";
+import { runInTransaction } from "../config/transaction";
+import { logCaseActivity } from "./caseActivity";
+import { endOfToday, rollbackEmis, sweepLedger } from "./ledgerEngine";
+import { ensureLoanStats, refreshLoanStats } from "./loanStats";
 
-// Records a human-readable entry in a case's activity timeline — the
-// "what changed and when" feed shown on the case detail page, distinct
-// from CaseRemark's free-text notes. Logging failures are swallowed so a
-// timeline write can never block the actual money/schedule mutation.
-const logCaseActivity = async (caseNo: string, type: string, message: string) => {
-  try {
-    await CaseActivity.create({ caseNo, type, message });
-  } catch (err) {
-    console.error("Failed to log case activity:", err);
-  }
-};
-
-// "MG005/012" -> "EMI #012", so timeline entries name the installment.
-const emiLabel = (schedule: any) => {
-  const no = String(schedule?.voucherId ?? "").split("/")[1];
-  return no ? `EMI #${no}` : "EMI";
-};
-
-// Marks one Due installment Paid out of the loan's ledger balance and logs it.
-// Every ledger-sweep path (payment entry, NACH upload, daily cron, transaction
-// edit/delete re-sweep) goes through here so each EMI settlement shows up on
-// the case timeline. Caller saves the loan.
-const settleEmiFromLedger = async (loan: any, schedule: any, source: string) => {
-  const emi = schedule.emi ?? 0;
-  loan.ledgerBalance = (loan.ledgerBalance ?? 0) - emi;
-  loan.futureUnearnedInterest = Math.max(0, (loan.futureUnearnedInterest ?? 0) - (schedule.interestAmt ?? 0));
-  loan.principalOutstands = Math.max(0, (loan.principalOutstands ?? 0) - (schedule.principalReduction ?? 0));
-  schedule.status = "Paid";
-  schedule.paidAmount = emi;
-  await schedule.save();
-  await logCaseActivity(loan.caseNo, "emi_paid", `${emiLabel(schedule)} (₹${emi}) marked Paid from ledger balance — ${source}`);
-};
-
-export const createLoan = async (loanData: ILoan): Promise<ILoan> => {
+const createLoanImpl = async (loanData: ILoan): Promise<ILoan> => {
   // Older form builds sent Aadhaar as "aadharNo", which the schema
   // ("addharNo") silently dropped. Accept either spelling.
   const legacyAadhaar = (loanData as any).aadharNo;
@@ -72,6 +44,7 @@ export const createLoan = async (loanData: ILoan): Promise<ILoan> => {
   savedLoan.loanScheduleIds = scheduleIds.map((id) => id.toString());
   await savedLoan.save();
   await logCaseActivity(savedLoan.caseNo, "case_created", `Case created (loan amount ₹${loanData.loanAmount}, tenure ${loanData.tenure})`);
+  await refreshLoanStats([savedLoan.caseNo]);
   return savedLoan;
 };
 
@@ -187,101 +160,28 @@ export const processUmrnFile = async (
     notFoundCases: notFound,
   };
 };
-export const getAllLoans = async (): Promise<ILoan[]> => {
-  const caseStatus = await LoanSchedule.aggregate([
-    {
-      $group: {
-        _id: "$caseNo",
-        statuses: { $addToSet: "$status" }
-      }
-    },
-    {
-      $project: {
-        caseNo: "$_id",
-        isFullyPaid: { $setEquals: ["$statuses", ["Paid"]] },
-        // No "Pending" rows left means the full tenure has already run its
-        // course — that's an overdue/expired case, not one still on track.
-        hasPending: { $in: ["Pending", "$statuses"] },
-      }
-    }
-  ]);
-  const pendingCaseNos = caseStatus
-    .filter(c => !c.isFullyPaid && c.hasPending)
-    .map(c => c.caseNo);
-  // A foreclosed case's schedule is never a pure {"Paid"} set (the closed-
-  // out rows are "Foreclosed"), so it already lands here — filter it out,
-  // it belongs in the dedicated Foreclosed tab instead.
-  const loans = await Loan.find({ caseNo: { $in: pendingCaseNos } });
-  return loans.filter((loan) => loan.status !== "foreclosed");
+// List payloads leave out the per-loan id arrays: no list screen uses them
+// and they were most of the response size.
+const LIST_PROJECTION = { loanScheduleIds: 0, transactions: 0 } as const;
+
+const loansIn = async (lifecycleStatus: string) => {
+  await ensureLoanStats();
+  return Loan.find({ lifecycleStatus }, LIST_PROJECTION).lean();
 };
 
-// A case whose tenure has fully run out (no "Pending" — i.e. future —
-// installments left) but still has unpaid "Due" ones: the borrower stopped
-// paying before finishing the loan instead of foreclosing it.
-export const getExpiredLoans = async (): Promise<any[]> => {
-  const caseStatus = await LoanSchedule.aggregate([
-    { $group: { _id: "$caseNo", statuses: { $addToSet: "$status" } } },
-    {
-      $project: {
-        caseNo: "$_id",
-        hasPending: { $in: ["Pending", "$statuses"] },
-        hasDue: { $in: ["Due", "$statuses"] },
-      },
-    },
-  ]);
-  const expiredCaseNos = caseStatus
-    .filter((c) => !c.hasPending && c.hasDue)
-    .map((c) => c.caseNo);
-  const loans = await Loan.find({ caseNo: { $in: expiredCaseNos } });
-  const eligible = loans.filter((loan) => loan.status !== "foreclosed");
+/** Loans still running: future installments remain. */
+export const getAllLoans = () => loansIn("ACTIVE");
 
-  // How many EMIs are sitting unpaid, and for how much — the whole point of
-  // this tab is spotting how overdue a case has gone.
-  const caseNos = eligible.map((l) => l.caseNo);
-  const dueStats = await LoanSchedule.aggregate([
-    { $match: { caseNo: { $in: caseNos }, status: "Due" } },
-    { $group: { _id: "$caseNo", dueCount: { $sum: 1 }, dueAmount: { $sum: "$emi" } } },
-  ]);
-  const statsMap = new Map(dueStats.map((s) => [s._id, s]));
+/**
+ * Tenure over (no Pending installments left) but EMIs still Due: the borrower
+ * stopped paying before finishing. dueCount/dueAmount are stored on the loan.
+ */
+export const getExpiredLoans = () => loansIn("MATURED_OVERDUE");
 
-  return eligible.map((loan) => {
-    const stats = statsMap.get(loan.caseNo) || { dueCount: 0, dueAmount: 0 };
-    return {
-      ...loan.toObject(),
-      dueCount: stats.dueCount ?? 0,
-      dueAmount: stats.dueAmount ?? 0,
-    };
-  });
-};
+/** Every installment paid. */
+export const getPaidLoans = () => loansIn("CLOSED");
 
-export const getPaidLoans = async (): Promise<ILoan[]> => {
-  const caseStatus = await LoanSchedule.aggregate([
-    {
-      $group: {
-        _id: "$caseNo",
-        statuses: { $addToSet: "$status" }
-      }
-    },
-    {
-      $project: {
-        caseNo: "$_id",
-        isFullyPaid: { $setEquals: ["$statuses", ["Paid"]] }
-      }
-    }
-  ]);
-
-  const paidCaseNos = caseStatus
-    .filter(c => c.isFullyPaid)
-    .map(c => c.caseNo);
-
-  const loans = await Loan.find({ caseNo: { $in: paidCaseNos } });
-  return loans.filter((loan) => loan.status !== "foreclosed");
-};
-
-
-export const getForeclosedLoans = async (): Promise<ILoan[]> => {
-  return Loan.find({ status: "foreclosed" });
-};
+export const getForeclosedLoans = () => loansIn("FORECLOSED");
 
 interface LoanFilter {
   caseNo?: string;
@@ -292,29 +192,29 @@ interface LoanFilter {
 // Case numbers are "<dealer prefix><digits>": MG = Ganesh Motor, MC = Chirag
 // Motor, MGreen = Green Wings. A plain ^MG match would also catch every
 // MGreen case, so a prefix only matches when a digit comes right after it.
-const escapeRegex = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+export const escapeRegex = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 export const casePrefixQuery = (prefix: string) => ({
   $regex: `^${escapeRegex(prefix.trim())}\\d`,
   $options: "i",
 });
 
-export const filterLoans = async (filters: LoanFilter): Promise<ILoan[]> => {
+export const filterLoans = async (filters: LoanFilter) => {
   const query: any = {};
 
   if (filters.caseNo) {
-    // Partial match (case-insensitive)
-    query.caseNo = { $regex: filters.caseNo, $options: "i" };
+    // Partial match (case-insensitive); input is escaped, never run as a regex.
+    query.caseNo = { $regex: escapeRegex(filters.caseNo), $options: "i" };
   }
 
   if (filters.name) {
-    query.name = { $regex: filters.name, $options: "i" };
+    query.name = { $regex: escapeRegex(filters.name), $options: "i" };
   }
 
   if (filters.prefix) {
     query.caseNo = casePrefixQuery(filters.prefix);
   }
 
-  return await Loan.find(query);
+  return Loan.find(query, LIST_PROJECTION).lean();
 };
 
 interface LedgerFilter {
@@ -324,105 +224,48 @@ interface LedgerFilter {
   prefix?: string;
 }
 
-export const getLedgerLoans = async (
-  filters: LedgerFilter
-): Promise<any[]> => {
-  // The Foreclosed/Expired tabs list every matching case, not just ones
-  // sitting on a leftover ledger balance — neither status touches
-  // ledgerBalance, so most of them would be filtered out by the
-  // ledgerBalance>0 check below.
+const LEDGER_TAB_STATUS: Record<string, string> = {
+  pending: "ACTIVE",
+  paid: "CLOSED",
+  expired: "MATURED_OVERDUE",
+  foreclosed: "FORECLOSED",
+};
+
+export const getLedgerLoans = async (filters: LedgerFilter): Promise<any[]> => {
+  await ensureLoanStats();
+
+  // The Foreclosed/Expired tabs list every matching case; the others (and the
+  // unfiltered view) only cases holding a positive ledger balance.
   const query: any =
     filters.status === "foreclosed" || filters.status === "expired"
       ? {}
       : { ledgerBalance: { $gt: 0 } };
-  if (filters.status === "foreclosed") {
-    query.status = "foreclosed";
+  if (filters.status && LEDGER_TAB_STATUS[filters.status]) {
+    query.lifecycleStatus = LEDGER_TAB_STATUS[filters.status];
   }
 
   if (filters.caseNo) {
-    query.caseNo = { $regex: filters.caseNo, $options: "i" };
+    query.caseNo = { $regex: escapeRegex(filters.caseNo), $options: "i" };
   }
 
   if (filters.name) {
-    query.name = { $regex: filters.name, $options: "i" };
+    query.name = { $regex: escapeRegex(filters.name), $options: "i" };
   }
 
   if (filters.prefix) {
     query.caseNo = casePrefixQuery(filters.prefix);
   }
 
-  let loans = await Loan.find(query);
+  const loans = await Loan.find(query, LIST_PROJECTION).lean();
 
-  if (filters.status === "pending" || filters.status === "paid") {
-    const caseStatus = await LoanSchedule.aggregate([
-      { $group: { _id: "$caseNo", statuses: { $addToSet: "$status" } } },
-      {
-        $project: {
-          caseNo: "$_id",
-          isFullyPaid: { $setEquals: ["$statuses", ["Paid"]] },
-          hasPending: { $in: ["Pending", "$statuses"] },
-        },
-      },
-    ]);
-    const paidCaseNos = new Set(
-      caseStatus.filter((c) => c.isFullyPaid).map((c) => c.caseNo)
-    );
-    const pendingCaseNos = new Set(
-      caseStatus.filter((c) => !c.isFullyPaid && c.hasPending).map((c) => c.caseNo)
-    );
-    // Foreclosed/expired cases have their own tabs — never show them under
-    // Pending or Paid.
-    loans = loans.filter((loan) => {
-      if (loan.status === "foreclosed") return false;
-      return filters.status === "paid"
-        ? paidCaseNos.has(loan.caseNo)
-        : pendingCaseNos.has(loan.caseNo);
-    });
-  } else if (filters.status === "expired") {
-    const caseStatus = await LoanSchedule.aggregate([
-      { $group: { _id: "$caseNo", statuses: { $addToSet: "$status" } } },
-      {
-        $project: {
-          caseNo: "$_id",
-          hasPending: { $in: ["Pending", "$statuses"] },
-          hasDue: { $in: ["Due", "$statuses"] },
-        },
-      },
-    ]);
-    const expiredCaseNos = new Set(
-      caseStatus.filter((c) => !c.hasPending && c.hasDue).map((c) => c.caseNo)
-    );
-    loans = loans.filter(
-      (loan) => loan.status !== "foreclosed" && expiredCaseNos.has(loan.caseNo)
-    );
-  }
-
-  // EMI amount + how much is currently Due, so the ledger view can show
-  // whether a case's positive balance is just round-off leftover or an
-  // actual surplus sitting unapplied (ledgerBalance beyond what's Due —
-  // the same pattern as a stuck/unswept payment).
-  const caseNos = loans.map((l) => l.caseNo);
-  const scheduleStats = await LoanSchedule.aggregate([
-    { $match: { caseNo: { $in: caseNos } } },
-    {
-      $group: {
-        _id: "$caseNo",
-        emi: { $first: "$emi" },
-        dueAmount: {
-          $sum: { $cond: [{ $eq: ["$status", "Due"] }, "$emi", 0] },
-        },
-      },
-    },
-  ]);
-  const statsMap = new Map(scheduleStats.map((s) => [s._id, s]));
-
+  // excessAmount: balance beyond what is currently Due, i.e. money sitting
+  // unapplied rather than round-off leftover.
   return loans.map((loan) => {
-    const stats = statsMap.get(loan.caseNo) || { emi: 0, dueAmount: 0 };
     const ledgerBalance = loan.ledgerBalance ?? 0;
-    const dueAmount = stats.dueAmount ?? 0;
+    const dueAmount = loan.dueAmount ?? 0;
     return {
-      ...loan.toObject(),
-      emiAmount: stats.emi ?? 0,
+      ...loan,
+      emiAmount: loan.emiAmount ?? 0,
       dueAmount,
       excessAmount: Math.max(0, ledgerBalance - dueAmount),
     };
@@ -618,27 +461,12 @@ export const generateLoanCSV = async (
   return json2csvParser.parse(formattedData);
 };
 
-// Sweeps a loan's ledgerBalance against its Due schedules (oldest first),
-// marking each one Paid once enough balance has landed to cover it. Shared
-// by every payment-entry path (NACH transaction upload, bulk ledger upload)
-// so a payment is reflected in the schedule immediately, not just the ledger.
+// Pays a case's Due EMIs from its ledger balance right after money lands
+// (payment entry, NACH upload, bulk ledger upload, transfers). See ledgerEngine.
 const applyLedgerToSchedules = async (caseNo: string, source = "payment received") => {
-  const today = new Date();
-  today.setHours(23, 59, 59, 999);
-  const dueSchedules = await LoanSchedule.find({
-    caseNo,
-    status: "Due",
-    voucherDate: { $lte: today },
-  }).sort({ voucherDate: 1 });
-
   const loan = await Loan.findOne({ caseNo });
   if (!loan) return;
-
-  for (const schedule of dueSchedules) {
-    if ((loan.ledgerBalance ?? 0) < (schedule.emi ?? 0)) break;
-    await settleEmiFromLedger(loan, schedule, source);
-  }
-  await loan.save();
+  await sweepLedger(loan, source);
 };
 
 // getInstallmentsByCaseNo displays a NACH transaction's real payment date by
@@ -656,103 +484,136 @@ const formatValueDate = (raw: unknown): string => {
   return String(raw ?? "");
 };
 
+// Each NACH row is its own transaction: a bad row can't leave a half-posted
+// payment, and earlier rows stay posted if a later one fails.
 export const processTransactionData = async (rows: any[]) => {
   const currentUploadDate = new Date();
-
   for (const row of rows) {
-    const Status = row["Status"];
-    const UMRN = row["UMRN"];
-    const name = row["Beneficiary_Account_Holder_Name"];
-    const amount = Number(String(row["Amount"] ?? "").replace(/,/g, ""));
-    const reference = row["Transaction_Reference"];
-    const VocharId = uuidv4();
-    const narration = `${reference}_${name}_${UMRN}`;
-    const paymentMode = row["paymentMode"]?.toString().trim() || "NACH";
-    const valueDate = formatValueDate(row["Value_Date"]);
-    const caseNo = reference;
+    await runInTransaction(() => processTransactionRow(row, currentUploadDate));
+  }
+};
 
-    const transaction = {
-      UMRN,
-      Beneficiary_Account_Holder_Name: name,
-      amount,
-      Transaction_Reference: reference,
-      VocharId,
-      narration,
-      paymentMode,
-      Status,
-      Value_Date: valueDate,
-      VocharDate: currentUploadDate,
-      caseNo
-    };
+const processTransactionRow = async (row: any, currentUploadDate: Date) => {
+  const Status = row["Status"];
+  const UMRN = row["UMRN"];
+  const name = row["Beneficiary_Account_Holder_Name"];
+  const amount = Number(String(row["Amount"] ?? "").replace(/,/g, ""));
+  const reference = row["Transaction_Reference"];
+  const VocharId = uuidv4();
+  const narration = `${reference}_${name}_${UMRN}`;
+  const paymentMode = row["paymentMode"]?.toString().trim() || "NACH";
+  const valueDate = formatValueDate(row["Value_Date"]);
+  const caseNo = reference;
 
-    const createdTxn = await Transaction.create(transaction);
-    const loan = await Loan.findOne({ caseNo });
+  const transaction = {
+    UMRN,
+    Beneficiary_Account_Holder_Name: name,
+    amount,
+    Transaction_Reference: reference,
+    VocharId,
+    narration,
+    paymentMode,
+    Status,
+    Value_Date: valueDate,
+    VocharDate: currentUploadDate,
+    caseNo
+  };
 
-    if (loan) {
-      loan.transactions = loan.transactions || [];
-      loan.transactions.push(createdTxn._id as mongoose.Types.ObjectId);
+  const createdTxn = await Transaction.create(transaction);
+  const loan = await Loan.findOne({ caseNo });
 
-      if (Status === "Completed") {
-        loan.ledgerBalance = (loan.ledgerBalance || 0) + amount;
-      }
+  if (loan) {
+    loan.transactions = loan.transactions || [];
+    loan.transactions.push(createdTxn._id as mongoose.Types.ObjectId);
 
-      await loan.save();
+    if (Status === "Completed") {
+      loan.ledgerBalance = (loan.ledgerBalance || 0) + amount;
+    }
 
-      if (Status === "Completed") {
-        await logCaseActivity(caseNo, "nach_payment", `NACH payment of ₹${amount} received (value date ${valueDate || "—"})`);
-        await applyLedgerToSchedules(caseNo, "NACH payment");
-      } else {
-        await logCaseActivity(caseNo, "nach_failed", `NACH debit of ₹${amount} not completed — status "${Status ?? "unknown"}" (value date ${valueDate || "—"})`);
-      }
+    await loan.save();
+
+    if (Status === "Completed") {
+      await logCaseActivity(caseNo, "nach_payment", `NACH payment of ₹${amount} received (value date ${valueDate || "—"})`);
+      await applyLedgerToSchedules(caseNo, "NACH payment");
+    } else {
+      await logCaseActivity(caseNo, "nach_failed", `NACH debit of ₹${amount} not completed — status "${Status ?? "unknown"}" (value date ${valueDate || "—"})`);
     }
   }
 };
 
 
-export const processDueInstallments = async (): Promise<{ processed: number; skipped: number }> => {
-  const today = new Date();
-  today.setHours(23, 59, 59, 999);
+// The daily job can be started by the boot run, the midnight node-cron and
+// /api/run-cron. Concurrent callers in this process share the run already in
+// flight; across processes a lease in the JobLock collection keeps it to one.
+type DueInstallmentsResult = { processed: number; skipped: number; alreadyRunning?: boolean };
+const DUE_INSTALLMENTS_JOB = "due-installments";
+let dueInstallmentsRun: Promise<DueInstallmentsResult> | null = null;
 
-  // Promote Pending → Due for all installments whose date has arrived
+export const processDueInstallments = (): Promise<DueInstallmentsResult> => {
+  if (!dueInstallmentsRun) {
+    dueInstallmentsRun = (async () => {
+      const owner = await acquireJobLock(DUE_INSTALLMENTS_JOB, 30 * 60 * 1000);
+      if (!owner) return { processed: 0, skipped: 0, alreadyRunning: true };
+      try {
+        const result = await runDueInstallments();
+        // Installments fall due by date, so every loan's stats can move daily.
+        await refreshLoanStats();
+        return result;
+      } finally {
+        await releaseJobLock(DUE_INSTALLMENTS_JOB, owner);
+      }
+    })().finally(() => {
+      dueInstallmentsRun = null;
+    });
+  }
+  return dueInstallmentsRun;
+};
+
+const runDueInstallments = async (): Promise<DueInstallmentsResult> => {
+  const today = endOfToday();
+
+  // Promote Pending -> Due for every installment whose date has arrived.
   await LoanSchedule.updateMany(
     { status: "Pending", voucherDate: { $lte: today } },
     { $set: { status: "Due" } }
   );
 
-  // Now fetch all Due installments (oldest first)
-  const activeSchedules = await LoanSchedule.find({
-    status: "Due",
-    voucherDate: { $lte: today },
-  }).sort({ voucherDate: 1 });
+  // Cheap pre-filter: only cases whose ledger balance could cover at least
+  // their smallest Due EMI need a settlement transaction at all.
+  const dueByCase = await LoanSchedule.aggregate<{ _id: string; dueCount: number; minEmi: number }>([
+    { $match: { status: "Due", voucherDate: { $lte: today } } },
+    { $group: { _id: "$caseNo", dueCount: { $sum: 1 }, minEmi: { $min: "$emi" } } },
+  ]);
+  const totalDue = dueByCase.reduce((sum, c) => sum + c.dueCount, 0);
+  if (totalDue === 0) return { processed: 0, skipped: 0 };
 
-  if (activeSchedules.length === 0) return { processed: 0, skipped: 0 };
+  const minEmiByCase = new Map(dueByCase.map((c) => [c._id, c.minEmi ?? 0]));
+  const balances = await Loan.find(
+    { caseNo: { $in: [...minEmiByCase.keys()] } },
+    { caseNo: 1, ledgerBalance: 1 }
+  ).lean();
+  const candidates = balances.filter(
+    (l) => (l.ledgerBalance ?? 0) >= (minEmiByCase.get(l.caseNo) ?? Infinity)
+  );
 
-  // Batch load all loans in one query — no N+1
-  const caseNos = [...new Set(activeSchedules.map((s) => s.caseNo))];
-  const loans = await Loan.find({ caseNo: { $in: caseNos } });
-  const loanMap = new Map(loans.map((l) => [l.caseNo, l]));
-
+  // One short transaction per case: the loan is re-read inside it, so a
+  // payment posted while the job runs is never overwritten.
   let processed = 0;
-  let skipped = 0;
-
-  for (const schedule of activeSchedules) {
-    const loan = loanMap.get(schedule.caseNo as string);
-    const totalEMI = schedule.emi ?? 0;
-
-    if (!loan || (loan.ledgerBalance ?? 0) < totalEMI) {
-      skipped++;
-      continue;
+  for (const { caseNo } of candidates) {
+    try {
+      processed += await runInTransaction(async () => {
+        const loan = await Loan.findOne({ caseNo });
+        return loan ? sweepLedger(loan, "daily auto-settlement") : 0;
+      });
+    } catch (err) {
+      console.error(`Daily settlement failed for case ${caseNo}:`, err);
     }
-
-    await settleEmiFromLedger(loan, schedule, "daily auto-settlement");
-    await loan.save();
-    processed++;
   }
 
-  return { processed, skipped };
+  return { processed, skipped: totalDue - processed };
 };
 
-export const addAmountToLedger = async (
+const addAmountToLedgerImpl = async (
   caseNo: string,
   amount: number,
   otherCharges: number = 0,
@@ -801,7 +662,7 @@ export const addAmountToLedger = async (
 // history shows exactly where the money went/came from, and editing or
 // deleting either row (see editTransaction/deleteTransaction) reverses both
 // sides together instead of leaving one case's ledger out of sync.
-export const transferLedgerBalance = async (
+const transferLedgerBalanceImpl = async (
   fromCaseNo: string,
   toCaseNo: string,
   amount: number,
@@ -877,65 +738,7 @@ export const transferLedgerBalance = async (
   };
 };
 
-// Helper function to rollback EMIs for a loan by amount
-const rollbackEmis = async (loan: any, amountToRollback: number) => {
-  const paidSchedules = await LoanSchedule.find({ caseNo: loan.caseNo, status: "Paid" }).sort({ voucherDate: -1 });
-
-  let remainingRollback = amountToRollback;
-
-  for (const schedule of paidSchedules) {
-    if (remainingRollback <= 0) break;
-
-    const emi = schedule.emi ?? 0;
-    if (remainingRollback >= emi) {
-      // Rollback this EMI
-      loan.ledgerBalance = (loan.ledgerBalance || 0) + emi;
-      loan.principalOutstands = (loan.principalOutstands || 0) + (schedule.principalReduction ?? 0);
-      loan.futureUnearnedInterest = (loan.futureUnearnedInterest || 0) + (schedule.interestAmt ?? 0);
-      schedule.status = "Due";
-      schedule.paidAmount = 0;
-      remainingRollback -= emi;
-      await schedule.save();
-      await logCaseActivity(loan.caseNo, "emi_reverted", `${emiLabel(schedule)} (₹${emi}) reverted from Paid to Due — amount returned to ledger`);
-    }
-  }
-
-  await loan.save();
-};
-
-// Helper function to apply cron logic for a single loan
-const applyCronForLoan = async (loan: any) => {
-  const activeSchedules = await LoanSchedule.find({ caseNo: loan.caseNo, status: "Due" }).sort({ voucherDate: 1 });
-
-  for (const schedule of activeSchedules) {
-    if ((loan.ledgerBalance ?? 0) < (schedule.emi ?? 0)) continue;
-
-    const interestToDeduct = schedule.interestAmt ?? 0;
-    const principalToDeduct = schedule.principalReduction ?? 0;
-    const totalEMI = schedule.emi ?? 0;
-
-    if (loan.futureUnearnedInterest >= interestToDeduct) {
-      loan.futureUnearnedInterest -= interestToDeduct;
-    } else {
-      continue;
-    }
-    if (loan.principalOutstands >= principalToDeduct) {
-      loan.principalOutstands -= principalToDeduct;
-    } else {
-      continue;
-    }
-    loan.ledgerBalance = (loan.ledgerBalance ?? 0) - totalEMI;
-
-    schedule.status = "Paid";
-    schedule.paidAmount = totalEMI;
-
-    await loan.save();
-    await schedule.save();
-    await logCaseActivity(loan.caseNo, "emi_paid", `${emiLabel(schedule)} (₹${totalEMI}) marked Paid from ledger balance — re-applied after transaction edit`);
-  }
-};
-
-export const deleteTransaction = async (transactionId: string): Promise<{ success: boolean; message?: string }> => {
+const deleteTransactionImpl = async (transactionId: string): Promise<{ success: boolean; message?: string }> => {
   const transaction = await Transaction.findById(transactionId);
   if (!transaction) {
     return { success: false, message: "Transaction not found." };
@@ -1007,7 +810,7 @@ export const deleteTransaction = async (transactionId: string): Promise<{ succes
 // path does. Remaining Pending/Due rows are marked "Foreclosed" (not
 // "Paid") so reports can tell a case that ran its full term apart from one
 // that was paid off early.
-export const foreclosureLoan = async (
+const foreclosureLoanImpl = async (
   caseNo: string,
   charges: number = 0,
   paymentMode: string = "Cash",
@@ -1065,6 +868,7 @@ export const foreclosureLoan = async (
 
   await logCaseActivity(caseNo, "foreclosed", `Case foreclosed — payoff ₹${payoffAmount}${remarks ? ` — ${remarks}` : ""}`);
 
+  await refreshLoanStats([caseNo]);
   return { success: true, payoffAmount, loan };
 };
 
@@ -1072,7 +876,7 @@ export const foreclosureLoan = async (
 // Pending/Due (whichever their date implies today) and puts the
 // pre-foreclosure principal/interest snapshot back, then deletes the
 // foreclosure payoff transaction it logged.
-export const unforecloseLoan = async (
+const unforecloseLoanImpl = async (
   caseNo: string
 ): Promise<{ success: boolean; message?: string; loan?: ILoan }> => {
   const loan = await Loan.findOne({ caseNo });
@@ -1113,6 +917,7 @@ export const unforecloseLoan = async (
 
   await logCaseActivity(caseNo, "unforeclosed", "Foreclosure reversed — case active again");
 
+  await refreshLoanStats([caseNo]);
   return { success: true, loan };
 };
 
@@ -1134,7 +939,7 @@ export const foreclosureLoansBulk = async (
   return { successCaseNos, failed };
 };
 
-export const editTransaction = async (
+const editTransactionImpl = async (
   transactionId: string,
   updates: { amount?: number; otherCharges?: number; paymentMode?: string; remarks?: string; date?: Date }
 ): Promise<{ success: boolean; ledgerBalance?: number; message?: string }> => {
@@ -1194,7 +999,7 @@ export const editTransaction = async (
   await loan.save();
 
   // Run cron logic
-  await applyCronForLoan(loan);
+  await sweepLedger(loan, "re-applied after transaction edit");
 
   // Mirror the edited amount (opposite sign) onto the linked case so the
   // transfer stays balanced — e.g. editing the "in" leg up by 500 pulls
@@ -1208,7 +1013,7 @@ export const editTransaction = async (
 
     linkedLoan.ledgerBalance = (linkedLoan.ledgerBalance || 0) + (linkedTxn.amount || 0);
     await linkedLoan.save();
-    await applyCronForLoan(linkedLoan);
+    await sweepLedger(linkedLoan, "re-applied after transaction edit");
   }
 
   if (isTransfer && linkedTxn) {
@@ -1297,7 +1102,7 @@ const displayField = (key: string, value: any, sensitive?: boolean): string => {
   return sensitive ? maskValue(s) : s;
 };
 
-export const updateLoanDetails = async (
+const updateLoanDetailsImpl = async (
   caseNo: string,
   updates: Record<string, any>,
   reason?: string
@@ -1384,7 +1189,25 @@ export const updateLoanDetails = async (
     changes.unshift(`Case No: ${oldCaseNo} → ${newCaseNo}`);
   }
 
+  await refreshLoanStats([newCaseNo]);
   return { success: true, loan, caseNo: newCaseNo, changes };
 };
 
-
+// Every operation that moves money or rewrites a case runs as one
+// all-or-nothing MongoDB transaction (see config/transaction.ts).
+export const createLoan = (...args: Parameters<typeof createLoanImpl>) =>
+  runInTransaction(() => createLoanImpl(...args));
+export const addAmountToLedger = (...args: Parameters<typeof addAmountToLedgerImpl>) =>
+  runInTransaction(() => addAmountToLedgerImpl(...args));
+export const transferLedgerBalance = (...args: Parameters<typeof transferLedgerBalanceImpl>) =>
+  runInTransaction(() => transferLedgerBalanceImpl(...args));
+export const deleteTransaction = (...args: Parameters<typeof deleteTransactionImpl>) =>
+  runInTransaction(() => deleteTransactionImpl(...args));
+export const foreclosureLoan = (...args: Parameters<typeof foreclosureLoanImpl>) =>
+  runInTransaction(() => foreclosureLoanImpl(...args));
+export const unforecloseLoan = (...args: Parameters<typeof unforecloseLoanImpl>) =>
+  runInTransaction(() => unforecloseLoanImpl(...args));
+export const editTransaction = (...args: Parameters<typeof editTransactionImpl>) =>
+  runInTransaction(() => editTransactionImpl(...args));
+export const updateLoanDetails = (...args: Parameters<typeof updateLoanDetailsImpl>) =>
+  runInTransaction(() => updateLoanDetailsImpl(...args));

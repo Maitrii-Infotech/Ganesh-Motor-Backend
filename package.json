@@ -7,7 +7,8 @@
     "dev": "nodemon  --exec ts-node index.ts",
     "build": "tsc",
     "start": "node dist/index.js",
-    "register-user": "ts-node src/scripts/registerUser.ts"
+    "register-user": "ts-node src/scripts/registerUser.ts",
+    "test": "node -r ts-node/register --test src/services/ledgerEngine.test.ts src/services/loanStats.test.ts"
   },
   "keywords": [],
   "author": "",

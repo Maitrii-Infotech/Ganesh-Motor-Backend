@@ -358,7 +358,7 @@ export const getLoanSchedule = async (req: Request, res: Response) => {
       );
     }
 
-    const schedule = await LoanSchedule.find({ caseNo }).sort({ month: 1 });
+    const schedule = await LoanSchedule.find({ caseNo }).sort({ voucherDate: 1 });
     return sendSuccessResponse(
       res,
       { loan, schedule },
@@ -930,7 +930,10 @@ export const downloadMasterExport = async (req: Request, res: Response) => {
 export const runCronJob = async (req: Request, res: Response) => {
   try {
     const result = await loanService.processDueInstallments();
-    sendSuccessResponse(res, result, `Cron done. Processed: ${result.processed}, Skipped: ${result.skipped}`);
+    const message = result.alreadyRunning
+      ? "Due-installment job is already running elsewhere; skipped."
+      : `Cron done. Processed: ${result.processed}, Skipped: ${result.skipped}`;
+    sendSuccessResponse(res, result, message);
   } catch (error: any) {
     console.error("Cron error:", error);
     sendErrorResponse(res, error.message || "Cron failed", STATUS_CODES.INTERNAL_SERVER_ERROR);

@@ -41,6 +41,14 @@ export interface ILoan extends Document {
   foreclosureTransactionId?: mongoose.Types.ObjectId;
   preForeclosurePrincipalOutstands?: number;
   preForeclosureFutureUnearnedInterest?: number;
+  // Stored stats, maintained by services/loanStats.ts
+  lifecycleStatus?: "ACTIVE" | "MATURED_OVERDUE" | "CLOSED" | "FORECLOSED" | null;
+  emiAmount?: number;
+  dueCount?: number;
+  dueAmount?: number;
+  paidCount?: number;
+  nextDueDate?: Date | null;
+  statsUpdatedAt?: Date;
 }
 
 const loanSchema: Schema = new Schema({
@@ -86,6 +94,19 @@ const loanSchema: Schema = new Schema({
   preForeclosurePrincipalOutstands: { type: Number },
   preForeclosureFutureUnearnedInterest: { type: Number },
 
+  // Derived from the installments; see services/loanStats.ts.
+  lifecycleStatus: {
+    type: String,
+    enum: ["ACTIVE", "MATURED_OVERDUE", "CLOSED", "FORECLOSED", null],
+    default: null,
+  },
+  emiAmount: { type: Number },
+  dueCount: { type: Number },
+  dueAmount: { type: Number },
+  paidCount: { type: Number },
+  nextDueDate: { type: Date },
+  statsUpdatedAt: { type: Date },
+
   loanScheduleIds: [
     { type: mongoose.Schema.Types.ObjectId, ref: "LoanSchedule" },
   ],
@@ -94,5 +115,8 @@ const loanSchema: Schema = new Schema({
     { type: mongoose.Schema.Types.ObjectId, ref: "Transaction" }
   ],
 });
+
+loanSchema.index({ status: 1 });
+loanSchema.index({ lifecycleStatus: 1, caseNo: 1 });
 
 export const Loan = mongoose.model<ILoan>("Loan", loanSchema);

@@ -9,9 +9,14 @@ import { getJwtSecret } from "../config/jwt";
 
 export const loginUser = async (req: Request, res: Response) => {
   try {
-    const { email, password } = req.body;
+    const { email, password } = req.body ?? {};
+    if (typeof email !== "string" || typeof password !== "string" || !email || !password) {
+      res.status(400).json({ message: "Invalid email or password" });
+      return;
+    }
 
-    // Check if user exists
+    // Strings only: an object like { "$ne": null } would otherwise be run
+    // as a MongoDB query operator.
     const user = await User.findOne({ email });
     if (!user) {
        res.status(400).json({ message: "Invalid email or password" });
