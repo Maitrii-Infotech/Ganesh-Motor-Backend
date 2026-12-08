@@ -1093,6 +1093,16 @@ const EDITABLE_FIELDS: { key: string; label: string; sensitive?: boolean }[] = [
 // Stored as numbers; everything else in EDITABLE_FIELDS is a string.
 const NUMERIC_FIELDS = new Set(["yearOfMake", "billValue"]);
 
+// ID formats checked when a value is changed by edit; same rules as the
+// bulk loan import (ID_COLUMNS in loanController) and the frontend forms.
+const EDIT_FORMATS: Record<string, { pattern: RegExp; rule: string; strip?: RegExp }> = {
+  addharNo: { pattern: /^\d{12}$/, rule: "must be 12 digits", strip: /[\s.-]/g },
+  panNo: { pattern: /^[A-Z]{5}[0-9]{4}[A-Z]$/, rule: "format must be ABCDE1234F" },
+  voterId: { pattern: /^[A-Z0-9/]{6,20}$/, rule: "6-20 letters/digits" },
+  rationCardNo: { pattern: /^[A-Z0-9/-]{4,20}$/, rule: "4-20 letters/digits" },
+  ifcecode: { pattern: /^[A-Z]{4}0[A-Z0-9]{6}$/, rule: "format must be ABCD0123456" },
+};
+
 // Case numbers are "<letters><digits>" (MG0012, MC0190, MGreen0001).
 const CASE_NO_PATTERN = /^[A-Za-z]+\d+$/;
 
@@ -1143,6 +1153,11 @@ const updateLoanDetailsImpl = async (
     }
     if (NUMERIC_FIELDS.has(field.key) && next && !/^\d+(\.\d+)?$/.test(next as string)) {
       return { success: false, message: `${field.label} must be a number.` };
+    }
+    const fmt = EDIT_FORMATS[field.key];
+    if (fmt && next) {
+      const value = fmt.strip ? String(next).replace(fmt.strip, "") : String(next);
+      if (!fmt.pattern.test(value)) return { success: false, message: `${field.label} ${fmt.rule}.` };
     }
     changes.push(
       `${field.label}: ${displayField(field.key, prev, field.sensitive)} → ${displayField(field.key, next, field.sensitive)}`
