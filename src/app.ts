@@ -1,6 +1,7 @@
 import { env } from "./config/env";
 import express from "express";
 import mongoose from "mongoose";
+import compression from "compression";
 import loanRoutes from "./routes/loanRoutes";
 import v1Routes from "./v1/routes";
 import userloginroutes from "./routes/userRoutes"
@@ -15,6 +16,8 @@ app.set("trust proxy", 1);
 app.disable("x-powered-by");
 
 // Middleware
+// gzip JSON responses: list endpoints shrink ~8-10x over the wire.
+app.use(compression());
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 app.use(express.static("public"));

@@ -590,7 +590,7 @@ export const uploadTransactions = async (req: Request, res: Response) => {
 
 export const getUploadedTransactions = async (req: Request, res: Response) => {
   try {
-    const transactions = await Transaction.find().lean();
+    const transactions = await Transaction.find({}, { __v: 0, updatedAt: 0 }).lean();
 
     const caseNos = [
       ...new Set(transactions.map((t) => t.caseNo || t.Transaction_Reference)),
