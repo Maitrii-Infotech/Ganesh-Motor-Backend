@@ -5,13 +5,18 @@ dotenv.config();
 
 // All settings the server reads, checked once at boot. A missing or malformed
 // value stops startup with one clear message instead of failing later.
+// Blank values (e.g. an unset GitHub secret written as `PORT=`) count as
+// missing, so their defaults apply, as before.
+const blankToUndefined = (v: unknown) => (typeof v === "string" && v.trim() === "" ? undefined : v);
+const opt = <T extends z.ZodTypeAny>(schema: T) => z.preprocess(blankToUndefined, schema);
+
 const EnvSchema = z.object({
-  NODE_ENV: z.enum(["development", "production", "test"]).default("development"),
-  PORT: z.coerce.number().int().min(1).max(65535).default(6000),
-  MONGO_URI: z.string().trim().min(1, "is required"),
-  JWT_SECRET: z.string().trim().min(1, "is required"),
-  JWT_EXPIRES_IN: z.string().trim().min(1).default("7d"),
-  LOG_LEVEL: z.enum(["fatal", "error", "warn", "info", "debug", "trace", "silent"]).default("info"),
+  NODE_ENV: opt(z.string().trim().default("development")),
+  PORT: opt(z.coerce.number().int().min(1).max(65535).default(6000)),
+  MONGO_URI: opt(z.string({ required_error: "is required" }).trim()),
+  JWT_SECRET: opt(z.string({ required_error: "is required" }).trim()),
+  JWT_EXPIRES_IN: opt(z.string().trim().default("7d")),
+  LOG_LEVEL: opt(z.enum(["fatal", "error", "warn", "info", "debug", "trace", "silent"]).default("info")),
 });
 
 const parsed = EnvSchema.safeParse(process.env);
