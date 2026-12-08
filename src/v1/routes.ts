@@ -146,4 +146,131 @@ router.get("/transactions", (req, res) =>
   })
 );
 
+// GET /dashboard : portfolio KPIs, this month's demand vs collection,
+// 12-month collections trend and a per-dealer split. Reads stored loan
+// stats, so it stays a handful of index-backed aggregations.
+const DEALER_EXPR = {
+  $switch: {
+    branches: [
+      { case: { $regexMatch: { input: "$caseNo", regex: /^MGreen\d/i } }, then: "MGreen" },
+      { case: { $regexMatch: { input: "$caseNo", regex: /^MG\d/i } }, then: "MG" },
+      { case: { $regexMatch: { input: "$caseNo", regex: /^MC\d/i } }, then: "MC" },
+    ],
+    default: "Other",
+  },
+};
+const OPEN = ["ACTIVE", "MATURED_OVERDUE"];
+
+router.get("/dashboard", (_req, res) =>
+  send(res, async () => {
+    await ensureLoanStats();
+    const now = new Date();
+    const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
+    const nextMonth = new Date(now.getFullYear(), now.getMonth() + 1, 1);
+    const dayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const dayEnd = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+    const trendStart = new Date(now.getFullYear(), now.getMonth() - 11, 1);
+
+    const [byStatus, byDealer, month, today, trend] = await Promise.all([
+      Loan.aggregate([
+        {
+          $group: {
+            _id: "$lifecycleStatus",
+            count: { $sum: 1 },
+            principalOutstanding: { $sum: { $ifNull: ["$principalOutstands", 0] } },
+            dueAmount: { $sum: { $ifNull: ["$dueAmount", 0] } },
+            loansWithDue: { $sum: { $cond: [{ $gt: ["$dueCount", 0] }, 1, 0] } },
+            unapplied: {
+              $sum: {
+                $max: [0, { $subtract: [{ $ifNull: ["$ledgerBalance", 0] }, { $ifNull: ["$dueAmount", 0] }] }],
+              },
+            },
+          },
+        },
+      ]),
+      Loan.aggregate([
+        { $match: { lifecycleStatus: { $in: OPEN } } },
+        {
+          $group: {
+            _id: DEALER_EXPR,
+            count: { $sum: 1 },
+            principalOutstanding: { $sum: { $ifNull: ["$principalOutstands", 0] } },
+            dueAmount: { $sum: { $ifNull: ["$dueAmount", 0] } },
+          },
+        },
+        { $sort: { _id: 1 } },
+      ]),
+      LoanSchedule.aggregate([
+        { $match: { voucherDate: { $gte: monthStart, $lt: nextMonth }, status: { $ne: "Foreclosed" } } },
+        {
+          $group: {
+            _id: null,
+            count: { $sum: 1 },
+            demand: { $sum: { $ifNull: ["$emi", 0] } },
+            collected: { $sum: { $cond: [{ $eq: ["$status", "Paid"] }, { $ifNull: ["$emi", 0] }, 0] } },
+            paidCount: { $sum: { $cond: [{ $eq: ["$status", "Paid"] }, 1, 0] } },
+          },
+        },
+      ]),
+      LoanSchedule.aggregate([
+        { $match: { voucherDate: { $gte: dayStart, $lt: dayEnd }, status: { $ne: "Foreclosed" } } },
+        { $group: { _id: null, count: { $sum: 1 }, amount: { $sum: { $ifNull: ["$emi", 0] } } } },
+      ]),
+      Transaction.aggregate([
+        { $match: { date: { $gte: trendStart }, transferType: { $exists: false } } },
+        {
+          $group: {
+            _id: { y: { $year: { date: "$date", timezone: "+05:30" } }, m: { $month: { date: "$date", timezone: "+05:30" } } },
+            amount: { $sum: { $ifNull: ["$amount", { $ifNull: ["$Amount", 0] }] } },
+            count: { $sum: 1 },
+          },
+        },
+        { $sort: { "_id.y": 1, "_id.m": 1 } },
+      ]),
+    ]);
+
+    const s = (k: string) => byStatus.find((r) => r._id === k) ?? {};
+    const open = byStatus.filter((r) => OPEN.includes(r._id));
+    const sum = (rows: any[], f: string) => rows.reduce((t, r) => t + (r[f] ?? 0), 0);
+    const m = month[0] ?? { count: 0, demand: 0, collected: 0, paidCount: 0 };
+
+    // Fill empty months so the chart always has 12 points.
+    const trendMap = new Map(trend.map((t) => [`${t._id.y}-${t._id.m}`, t]));
+    const collections = Array.from({ length: 12 }, (_, i) => {
+      const d = new Date(trendStart.getFullYear(), trendStart.getMonth() + i, 1);
+      const t = trendMap.get(`${d.getFullYear()}-${d.getMonth() + 1}`);
+      return { month: `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`, amount: t?.amount ?? 0, count: t?.count ?? 0 };
+    });
+
+    return {
+      success: true,
+      data: {
+        loans: {
+          active: s("ACTIVE").count ?? 0,
+          overdue: s("MATURED_OVERDUE").count ?? 0,
+          closed: s("CLOSED").count ?? 0,
+          foreclosed: s("FORECLOSED").count ?? 0,
+          total: sum(byStatus, "count"),
+        },
+        principalOutstanding: sum(open, "principalOutstanding"),
+        overdue: { loans: sum(open, "loansWithDue"), amount: sum(open, "dueAmount") },
+        unappliedBalance: sum(open, "unapplied"),
+        thisMonth: {
+          installments: m.count,
+          paidInstallments: m.paidCount,
+          demand: m.demand,
+          // EMIs are marked Paid only on their due date, so receipts this
+          // month (not Paid status) measure collection against demand.
+          settled: m.collected,
+          received: collections[11].amount,
+          efficiency: m.demand ? collections[11].amount / m.demand : null,
+        },
+        dueToday: { installments: today[0]?.count ?? 0, amount: today[0]?.amount ?? 0 },
+        collections,
+        dealers: byDealer.map((d) => ({ dealer: d._id, loans: d.count, principalOutstanding: d.principalOutstanding, dueAmount: d.dueAmount })),
+      },
+    };
+  })
+);
+
 export default router;
