@@ -346,6 +346,7 @@ export const getPrincipalOutstandingForLast30Days = async (
           $gte: startDate,
           $lt: endDate,
         },
+        status: { $ne: "Foreclosed" },
       },
     },
     {
@@ -370,6 +371,8 @@ export const filterLoanSchedule = async (
       $gte: istDayStart(startDate),
       $lte: istDayEnd(endDate),
     },
+    // Foreclosed installments were settled by the payoff: not a demand.
+    "loanSchedules.status": { $ne: "Foreclosed" },
   };
 
   // CaseNo prefix filter (e.g., MG..., MC...)
@@ -452,6 +455,7 @@ export const generateLoanCSV = async (
       $gte: istDayStart(startDate),
       $lte: istDayEnd(endDate),
     },
+    "loanSchedules.status": { $ne: "Foreclosed" },
   };
   if (caseNo) {
     matchFilter.caseNo = { $regex: caseNoSearchRegex(caseNo), $options: "i" };
