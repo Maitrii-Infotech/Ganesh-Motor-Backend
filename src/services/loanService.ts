@@ -220,7 +220,11 @@ export const escapeRegex = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&
 export const caseNoSearchRegex = (term: string): string => {
   const t = term.trim();
   const m = /^([A-Za-z]+)0*(\d+)$/.exec(t);
-  return m ? `^${escapeRegex(m[1])}0*${m[2]}` : `^${escapeRegex(t)}`;
+  if (m) return `^${escapeRegex(m[1])}0*${m[2]}`;
+  // Digits only ("100"): match any dealer prefix, MC0100 / MG100 / MGreen0100.
+  const digits = /^0*(\d+)$/.exec(t);
+  if (digits) return `^[A-Za-z]+0*${digits[1]}`;
+  return `^${escapeRegex(t)}`;
 };
 
 // Natural order for case numbers: MG9 < MG14 < MG00440 < MG004266.
@@ -839,6 +843,17 @@ const deleteTransactionImpl = async (transactionId: string): Promise<{ success: 
   return { success: true };
 };
 
+// A foreclosed case shows its schedule only up to the foreclosure date: later
+// rows stay stored (so unforeclose can restore them) but are hidden from reads.
+export const visibleSchedules = <T extends { status?: string | null; voucherDate?: Date | null }>(
+  rows: T[],
+  loan?: { status?: string | null; foreclosureDate?: Date | null } | null
+): T[] => {
+  if (!loan || loan.status !== "foreclosed" || !loan.foreclosureDate) return rows;
+  const cutoff = istDayEnd(istYmd(new Date(loan.foreclosureDate)));
+  return rows.filter((r) => !(r.status === "Foreclosed" && r.voucherDate && new Date(r.voucherDate) > cutoff));
+};
+
 // Closes a loan out mid-tenure: pays off the remaining principal in one
 // shot instead of walking the schedule EMI-by-EMI like every other payment
 // path does. Remaining Pending/Due rows are marked "Foreclosed" (not
@@ -848,14 +863,23 @@ const foreclosureLoanImpl = async (
   caseNo: string,
   charges: number = 0,
   paymentMode: string = "Cash",
-  remarks?: string
+  remarks?: string,
+  foreclosureDate?: Date,
+  receivedAmount?: number
 ): Promise<{ success: boolean; message?: string; payoffAmount?: number; loan?: ILoan }> => {
+  const closeDate = foreclosureDate ?? new Date();
   const loan = await Loan.findOne({ caseNo });
   if (!loan) {
     return { success: false, message: "Loan not found for provided caseNo." };
   }
   if (loan.status === "foreclosed") {
     return { success: false, message: "Loan is already foreclosed." };
+  }
+  if (loan.startDate && istYmd(closeDate) < istYmd(new Date(loan.startDate))) {
+    return {
+      success: false,
+      message: `Foreclosure date can't be before the loan start date (${istYmd(new Date(loan.startDate))}).`,
+    };
   }
 
   const remainingSchedules = await LoanSchedule.find({
@@ -866,7 +890,9 @@ const foreclosureLoanImpl = async (
     return { success: false, message: "Loan has no remaining installments — it is already fully paid." };
   }
 
-  const payoffAmount = Math.round((loan.principalOutstands ?? 0) + charges);
+  // Amount actually received is optional; default to outstanding principal + charges.
+  const payoffAmount =
+    receivedAmount !== undefined ? receivedAmount : Math.round((loan.principalOutstands ?? 0) + charges);
 
   // Only flip status — principalDue/futureUnearnedInterestLoanSchedule stay
   // as the original amortization schedule computed them, so an unforeclose
@@ -883,6 +909,7 @@ const foreclosureLoanImpl = async (
     otherCharges: charges,
     paymentMode,
     remarks: remarks || "Loan foreclosure settlement",
+    date: closeDate,
   });
   loan.transactions = loan.transactions || [];
   loan.transactions.push(transaction._id as mongoose.Types.ObjectId);
@@ -895,7 +922,7 @@ const foreclosureLoanImpl = async (
   loan.principalOutstands = 0;
   loan.futureUnearnedInterest = 0;
   loan.status = "foreclosed";
-  loan.foreclosureDate = new Date();
+  loan.foreclosureDate = closeDate;
   loan.foreclosureAmount = payoffAmount;
   loan.foreclosureCharges = charges;
   await loan.save();

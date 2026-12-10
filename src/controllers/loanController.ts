@@ -19,6 +19,7 @@ import Transaction from "../models/Transaction";
 import CaseRemark from "../models/CaseRemark";
 import CaseActivity from "../models/CaseActivity";
 import { Readable } from "stream";
+import { isYmd, istDayStart, istYmd } from "../lib/dates";
 
 function bufferToStream(buffer: Buffer): Readable {
   return Readable.from(buffer);
@@ -379,7 +380,10 @@ export const getLoanSchedule = async (req: Request, res: Response) => {
       );
     }
 
-    const schedule = await LoanSchedule.find({ caseNo }).sort({ voucherDate: 1 });
+    const schedule = loanService.visibleSchedules(
+      await LoanSchedule.find({ caseNo }).sort({ voucherDate: 1 }),
+      loan
+    );
     return sendSuccessResponse(
       res,
       { loan, schedule },
@@ -874,10 +878,11 @@ export const getInstallmentsByCaseNo = async (req: Request, res: Response) => {
       );
     }
 
-    const [installments, transactions] = await Promise.all([
+    const [allInstallments, transactions] = await Promise.all([
       LoanSchedule.find({ caseNo }).sort({ voucherDate: 1 }),
       Transaction.find({ caseNo }).sort({ date: 1 }),
     ]);
+    const installments = loanService.visibleSchedules(allInstallments, loan);
 
     if (!installments || installments.length === 0) {
       return sendErrorResponse(
@@ -1096,13 +1101,34 @@ export const deleteTransaction = async (req: Request, res: Response) => {
 export const foreclosureLoan = async (req: Request, res: Response) => {
   try {
     const { caseNo } = req.params;
-    const { charges, paymentMode, remarks } = req.body;
+    const { charges, paymentMode, remarks, foreclosureDate, amount } = req.body;
+
+    let receivedAmount: number | undefined;
+    if (amount !== undefined && amount !== null && String(amount).trim() !== "") {
+      receivedAmount = Number(amount);
+      if (!Number.isFinite(receivedAmount) || receivedAmount < 0) {
+        return sendErrorResponse(res, { message: "Invalid foreclosure amount." }, 400);
+      }
+    }
+
+    let closeDate: Date | undefined;
+    if (foreclosureDate) {
+      if (!isYmd(String(foreclosureDate))) {
+        return sendErrorResponse(res, { message: "Invalid foreclosure date." }, 400);
+      }
+      if (String(foreclosureDate) > istYmd(new Date())) {
+        return sendErrorResponse(res, { message: "Foreclosure date cannot be in the future." }, 400);
+      }
+      closeDate = istDayStart(String(foreclosureDate));
+    }
 
     const result = await loanService.foreclosureLoan(
       caseNo,
       Number(charges) || 0,
       paymentMode || "Cash",
-      remarks
+      typeof remarks === "string" ? remarks.trim() || undefined : undefined,
+      closeDate,
+      receivedAmount
     );
 
     if (!result.success) {

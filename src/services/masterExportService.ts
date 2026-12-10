@@ -3,7 +3,7 @@ import { Loan } from "../models/loanModel";
 import { LoanSchedule } from "../models/LoanSchedule";
 import Transaction from "../models/Transaction";
 import { parseDDMMYYYY } from "../helper";
-import { casePrefixQuery } from "./loanService";
+import { casePrefixQuery, visibleSchedules } from "./loanService";
 
 // ---------------------------------------------------------------------------
 // Installment chart ("ledger") — shared by the case page's Installment Chart
@@ -489,7 +489,7 @@ export const generateMasterExport = async (
     writeCaseSheet(
       ws,
       loan,
-      scheduleByCase.get(loan.caseNo) ?? [],
+      visibleSchedules(scheduleByCase.get(loan.caseNo) ?? [], loan),
       txnsByCase.get(loan.caseNo) ?? []
     );
   }

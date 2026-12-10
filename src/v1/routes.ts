@@ -4,7 +4,7 @@ import { Loan } from "../models/loanModel";
 import { LoanSchedule } from "../models/LoanSchedule";
 import Transaction from "../models/Transaction";
 import { ensureLoanStats } from "../services/loanStats";
-import { CASE_NO_COLLATION, caseNoSearchRegex, casePrefixQuery, escapeRegex } from "../services/loanService";
+import { visibleSchedules, CASE_NO_COLLATION, caseNoSearchRegex, casePrefixQuery, escapeRegex } from "../services/loanService";
 import { resolveCasePrefix } from "../services/masterExportService";
 import { toInstallmentDto, toLoanDetailDto, toLoanSummaryDto, toTransactionDto } from "./dto";
 
@@ -138,7 +138,11 @@ router.get("/loans/:caseNo", (req, res) =>
 // Full schedule (at most a few hundred rows per case), oldest first.
 router.get("/loans/:caseNo/installments", (req, res) =>
   send(res, async () => {
-    const rows = await LoanSchedule.find({ caseNo: req.params.caseNo }).sort({ voucherDate: 1 }).lean();
+    const [allRows, loan] = await Promise.all([
+      LoanSchedule.find({ caseNo: req.params.caseNo }).sort({ voucherDate: 1 }).lean(),
+      Loan.findOne({ caseNo: req.params.caseNo }, { status: 1, foreclosureDate: 1 }).lean(),
+    ]);
+    const rows = visibleSchedules(allRows, loan);
     return { success: true, data: rows.map(toInstallmentDto), meta: { total: rows.length } };
   })
 );
