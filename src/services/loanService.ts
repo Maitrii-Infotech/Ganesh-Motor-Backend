@@ -346,9 +346,11 @@ export const getPrincipalOutstandingForLast30Days = async (
           $gte: startDate,
           $lt: endDate,
         },
-        status: { $ne: "Foreclosed" },
       },
     },
+    { $lookup: { from: Loan.collection.name, localField: "caseNo", foreignField: "caseNo", as: "loan" } },
+    { $addFields: { foreclosureDate: { $arrayElemAt: ["$loan.foreclosureDate", 0] } } },
+    { $match: { $expr: notWrittenOffByForeclosure("$ROOT", "foreclosureDate") } },
     {
       $group: {
         _id: null,
@@ -361,6 +363,25 @@ export const getPrincipalOutstandingForLast30Days = async (
 };
 
 
+// Aggregation $expr: drops installments that a foreclosure wrote off, i.e.
+// Foreclosed rows dated after the foreclosure day. Rows up to and including
+// that day stay (they were genuinely due before the payoff).
+const notWrittenOffByForeclosure = (scheduleField: string, foreclosureDateField: string) => ({
+  $not: [
+    {
+      $and: [
+        { $eq: [`$${scheduleField}.status`, "Foreclosed"] },
+        {
+          $or: [
+            { $eq: [{ $ifNull: [`$${foreclosureDateField}`, null] }, null] },
+            { $gt: [`$${scheduleField}.voucherDate`, { $add: [`$${foreclosureDateField}`, 86399999] }] },
+          ],
+        },
+      ],
+    },
+  ],
+});
+
 export const filterLoanSchedule = async (
   startDate: string,
   endDate: string,
@@ -371,8 +392,6 @@ export const filterLoanSchedule = async (
       $gte: istDayStart(startDate),
       $lte: istDayEnd(endDate),
     },
-    // Foreclosed installments were settled by the payoff: not a demand.
-    "loanSchedules.status": { $ne: "Foreclosed" },
   };
 
   // CaseNo prefix filter (e.g., MG..., MC...)
@@ -415,6 +434,7 @@ export const filterLoanSchedule = async (
     },
     { $unwind: "$loanSchedules" },
     { $match: filter },
+    { $match: { $expr: notWrittenOffByForeclosure("loanSchedules", "foreclosureDate") } },
     { $sort: { "loanSchedules.voucherDate": 1 } },
     {
       $project: {
@@ -455,7 +475,6 @@ export const generateLoanCSV = async (
       $gte: istDayStart(startDate),
       $lte: istDayEnd(endDate),
     },
-    "loanSchedules.status": { $ne: "Foreclosed" },
   };
   if (caseNo) {
     matchFilter.caseNo = { $regex: caseNoSearchRegex(caseNo), $options: "i" };
@@ -471,6 +490,7 @@ export const generateLoanCSV = async (
     },
     { $unwind: "$loanSchedules" },
     { $match: matchFilter },
+    { $match: { $expr: notWrittenOffByForeclosure("loanSchedules", "foreclosureDate") } },
     {
       $project: {
         _id: 0,
