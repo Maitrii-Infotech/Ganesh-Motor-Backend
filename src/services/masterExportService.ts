@@ -116,7 +116,7 @@ export const buildInstallmentLedger = (
 // Master export: one workbook per dealer line, one sheet per case.
 // ---------------------------------------------------------------------------
 
-export const CASE_PREFIXES = ["MG", "MC", "MGreen"] as const;
+export const CASE_PREFIXES = ["MG", "MC", "MGreen", "Chomu_Tranch_"] as const;
 export type CasePrefix = (typeof CASE_PREFIXES)[number];
 
 export const resolveCasePrefix = (raw: unknown): CasePrefix | undefined => {

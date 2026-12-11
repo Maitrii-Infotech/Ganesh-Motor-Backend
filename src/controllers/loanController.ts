@@ -926,7 +926,7 @@ export const downloadMasterExport = async (req: Request, res: Response) => {
     if (!prefix) {
       return sendErrorResponse(
         res,
-        { message: "prefix must be one of MG, MC, MGreen" },
+        { message: "prefix must be one of MG, MC, MGreen, Chomu_Tranch_" },
         STATUS_CODES.BAD_REQUEST
       );
     }

@@ -73,7 +73,7 @@ router.get("/loans", (req, res) =>
 
     if (one(q.dealer)) {
       const prefix = resolveCasePrefix(q.dealer);
-      if (!prefix) throw new BadRequest("dealer must be MG, MC or MGreen");
+      if (!prefix) throw new BadRequest("dealer must be MG, MC, MGreen or Chomu_Tranch_");
       and.push({ caseNo: casePrefixQuery(prefix) });
     }
 
@@ -170,6 +170,7 @@ const DEALER_EXPR = {
       { case: { $regexMatch: { input: "$caseNo", regex: /^MGreen\d/i } }, then: "MGreen" },
       { case: { $regexMatch: { input: "$caseNo", regex: /^MG\d/i } }, then: "MG" },
       { case: { $regexMatch: { input: "$caseNo", regex: /^MC\d/i } }, then: "MC" },
+      { case: { $regexMatch: { input: "$caseNo", regex: /^Chomu_Tranch_\d/i } }, then: "Chomu_Tranch_" },
     ],
     default: "Other",
   },

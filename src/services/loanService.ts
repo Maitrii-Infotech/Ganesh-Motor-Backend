@@ -219,11 +219,11 @@ export const escapeRegex = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&
 // MG0014, MG148, ... Other text is matched from the start, escaped.
 export const caseNoSearchRegex = (term: string): string => {
   const t = term.trim();
-  const m = /^([A-Za-z]+)0*(\d+)$/.exec(t);
+  const m = /^([A-Za-z][A-Za-z_]*)0*(\d+)$/.exec(t);
   if (m) return `^${escapeRegex(m[1])}0*${m[2]}`;
   // Digits only ("100"): match any dealer prefix, MC0100 / MG100 / MGreen0100.
   const digits = /^0*(\d+)$/.exec(t);
-  if (digits) return `^[A-Za-z]+0*${digits[1]}`;
+  if (digits) return `^[A-Za-z][A-Za-z_]*0*${digits[1]}`;
   return `^${escapeRegex(t)}`;
 };
 
@@ -1169,8 +1169,9 @@ const EDIT_FORMATS: Record<string, { pattern: RegExp; rule: string; strip?: RegE
   ifcecode: { pattern: /^[A-Z]{4}0[A-Z0-9]{6}$/, rule: "format must be ABCD0123456" },
 };
 
-// Case numbers are "<letters><digits>" (MG0012, MC0190, MGreen0001).
-const CASE_NO_PATTERN = /^[A-Za-z]+\d+$/;
+// Case numbers are "<letters/underscores><digits>" (MG0012, MC0190,
+// MGreen0001, Chomu_Tranch_01).
+const CASE_NO_PATTERN = /^[A-Za-z][A-Za-z_]*\d+$/;
 
 // The timeline is visible to every user, so Aadhaar/PAN/account numbers only
 // show their last 4 characters there.
