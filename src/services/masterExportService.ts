@@ -265,7 +265,8 @@ const writeCaseSheet = (
   ws: ExcelJS.Worksheet,
   loan: any,
   schedule: any[],
-  transactions: any[]
+  transactions: any[],
+  amortOnly = false // single-case amort download: no totals, no installment chart
 ) => {
   COL_WIDTHS.forEach((w, i) => (ws.getColumn(i + 1).width = w));
   ws.pageSetup = {
@@ -316,9 +317,13 @@ const writeCaseSheet = (
     ["Ledger Balance", { v: num(loan.ledgerBalance ?? 0), fmt: MONEY }],
     ["Principal Outstanding", { v: num(loan.principalOutstands), fmt: MONEY }],
     ["Future Unearned Int.", { v: num(loan.futureUnearnedInterest), fmt: MONEY }],
-    ["Total EMI", { v: totalEMI, fmt: MONEY }],
-    ["Total Interest", { v: totalInterest, fmt: MONEY }],
-    ["Total Principal", { v: totalPrincipal, fmt: MONEY }],
+    ...(amortOnly
+      ? []
+      : ([
+          ["Total EMI", { v: totalEMI, fmt: MONEY }],
+          ["Total Interest", { v: totalInterest, fmt: MONEY }],
+          ["Total Principal", { v: totalPrincipal, fmt: MONEY }],
+        ] as Detail[])),
     ["EMIs Paid / Due / Pending", { v: `${paid} / ${due} / ${pending}` }],
     ["Chassis No", { v: text(loan.CHASSISNO) }],
     ["Engine No", { v: text(loan.ENGINENO) }],
@@ -351,6 +356,7 @@ const writeCaseSheet = (
   ws.addRow([]);
 
   // ---- Installment chart ----
+  if (!amortOnly) {
   sectionRow(ws, "INSTALLMENT CHART");
   headerRow(ws, [
     "SNO",
@@ -394,6 +400,7 @@ const writeCaseSheet = (
   });
   ws.addRow([]);
   ws.addRow([]);
+  }
 
   // ---- Amort chart ----
   sectionRow(ws, "AMORT CHART");
@@ -437,7 +444,7 @@ const writeCaseSheet = (
     else if (s.status === "Due") statusCell.fill = solid(FILL.red);
     else if (s.status === "Pending") statusCell.fill = solid(FILL.yellow);
   });
-  if (schedule.length > 0) {
+  if (schedule.length > 0 && !amortOnly) {
     const t = ws.addRow(["", "", "Total", totalEMI, totalInterest, totalPrincipal, null, ""]);
     for (let c = 1; c <= 8; c++) {
       const cell = t.getCell(c);
@@ -496,4 +503,23 @@ export const generateMasterExport = async (
 
   const buffer = Buffer.from(await workbook.xlsx.writeBuffer());
   return { buffer, caseCount: loans.length };
+};
+
+
+// One case, amort chart only: case details (no totals) + the EMI schedule.
+export const generateCaseAmortExport = async (
+  caseNo: string
+): Promise<{ buffer: Buffer; loan: any } | null> => {
+  const loan: any = await Loan.findOne({ caseNo }).lean();
+  if (!loan) return null;
+  const schedule = await LoanSchedule.find({ caseNo }).sort({ voucherDate: 1 }).lean();
+
+  const workbook = new ExcelJS.Workbook();
+  workbook.creator = "Ganesh Motor LMS";
+  workbook.created = new Date();
+  const ws = workbook.addWorksheet("Amort Chart");
+  writeCaseSheet(ws, loan, visibleSchedules(schedule as any[], loan), [], true);
+
+  const buffer = Buffer.from(await workbook.xlsx.writeBuffer());
+  return { buffer, loan };
 };

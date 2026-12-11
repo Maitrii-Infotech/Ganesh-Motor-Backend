@@ -12,6 +12,7 @@ import {
 import {
   buildInstallmentLedger,
   generateMasterExport,
+  generateCaseAmortExport,
   resolveCasePrefix,
 } from "../services/masterExportService";
 import XLSX from "xlsx";
@@ -949,6 +950,26 @@ export const downloadMasterExport = async (req: Request, res: Response) => {
     res.send(buffer);
   } catch (error: any) {
     logger.error({ err: error }, "Master export error");
+    return sendErrorResponse(res, error, STATUS_CODES.INTERNAL_SERVER_ERROR);
+  }
+};
+
+// GET /loans/:caseNo/amort-export — one case, case details + amort chart.
+export const downloadCaseAmortExport = async (req: Request, res: Response) => {
+  try {
+    const { caseNo } = req.params;
+    const result = await generateCaseAmortExport(caseNo);
+    if (!result) {
+      return sendErrorResponse(res, { message: "Loan not found" }, STATUS_CODES.NOT_FOUND);
+    }
+    res.setHeader(
+      "Content-Type",
+      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    );
+    res.attachment(`${caseNo}_Amort_Chart.xlsx`);
+    res.send(result.buffer);
+  } catch (error: any) {
+    logger.error({ err: error }, "Case amort export error");
     return sendErrorResponse(res, error, STATUS_CODES.INTERNAL_SERVER_ERROR);
   }
 };

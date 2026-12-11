@@ -52,26 +52,35 @@ const createLoanImpl = async (loanData: ILoan): Promise<ILoan> => {
 
 export const generateLoanSchedule = (loan: any) => {
   const monthlyInterestRate = loan.annualInterest / 12 / 100;
-  const emi =
+  const tenure = Number(loan.tenure);
+  const emiExact =
     (loan.loanAmount *
       monthlyInterestRate *
-      Math.pow(1 + monthlyInterestRate, loan.tenure)) /
-    (Math.pow(1 + monthlyInterestRate, loan.tenure) - 1);
+      Math.pow(1 + monthlyInterestRate, tenure)) /
+    (Math.pow(1 + monthlyInterestRate, tenure) - 1);
+  const emi = Math.round(emiExact);
 
-  let balance = loan.loanAmount;
-  const tempInterestList: number[] = [];
-  let tempBalance = loan.loanAmount;
-
-  for (let i = 1; i <= loan.tenure; i++) {
-    const iAmt = tempBalance * monthlyInterestRate;
-    const pAmt = emi - iAmt;
-    tempBalance -= pAmt;
-    tempInterestList.push(Math.round(iAmt));
+  // Whole-rupee schedule: interest is rounded each month, principal is
+  // EMI - interest, and the balance is carried in whole rupees. The last
+  // installment clears whatever balance is left, so total principal is
+  // exactly the loan amount (rounding each column on its own used to leave
+  // it 1 rupee over or under) and its EMI absorbs the rounding difference.
+  let balance = Math.round(loan.loanAmount);
+  const rows: { emi: number; interestAmt: number; principalReduction: number; principalDue: number }[] = [];
+  for (let month = 1; month <= tenure; month++) {
+    const interestAmt = Math.round(balance * monthlyInterestRate);
+    const last = month === tenure;
+    const principalReduction = last ? balance : emi - interestAmt;
+    balance -= principalReduction;
+    rows.push({
+      emi: last ? principalReduction + interestAmt : emi,
+      interestAmt,
+      principalReduction,
+      principalDue: balance > 0 ? balance : 0,
+    });
   }
 
-  const totalFutureInterest = tempInterestList.reduce((a, b) => a + b, 0);
-
-  let remainingInterest = totalFutureInterest;
+  let remainingInterest = rows.reduce((a, r) => a + r.interestAmt, 0);
 
   const schedule = [];
   let currentDate = new Date(loan.emiDate);
@@ -79,11 +88,9 @@ export const generateLoanSchedule = (loan: any) => {
   const today = new Date();
   today.setHours(0, 0, 0, 0);
 
-  for (let month = 1; month <= loan.tenure; month++) {
-    const interestAmt = balance * monthlyInterestRate;
-    const principalReduction = emi - interestAmt;
-    balance -= principalReduction;
-    remainingInterest -= Math.round(interestAmt);
+  for (let month = 1; month <= tenure; month++) {
+    const r = rows[month - 1];
+    remainingInterest -= r.interestAmt;
 
     const dueDate = new Date(
       currentDate.getFullYear(),
@@ -100,13 +107,13 @@ export const generateLoanSchedule = (loan: any) => {
       voucherId: `${loan.caseNo}/${String(month).padStart(3, "0")}`,
       status,
       voucherDate: dueDate,
-      emi: Math.round(emi),
+      emi: r.emi,
 
-      interestAmt: Math.round(interestAmt),
-      principalReduction: Math.round(principalReduction),
-      principalDue: balance > 0 ? Math.round(balance) : 0,
+      interestAmt: r.interestAmt,
+      principalReduction: r.principalReduction,
+      principalDue: r.principalDue,
       futureUnearnedInterestLoanSchedule:
-        remainingInterest > 0 ? Math.round(remainingInterest) : 0,
+        remainingInterest > 0 ? remainingInterest : 0,
     });
     currentDate.setMonth(currentDate.getMonth() + 1);
   }
@@ -1129,8 +1136,9 @@ const editTransactionImpl = async (
 };
 
 // Fields a user may edit on an existing case. Start date, EMI start date and
-// tenure are handled separately (planTermChange / rebuildSchedule) because
-// they regenerate the EMI schedule. Amount and interest are not editable.
+// tenure and annual interest are handled separately (planTermChange /
+// rebuildSchedule) because they regenerate the EMI schedule. Loan amount is
+// not editable.
 const EDITABLE_FIELDS: { key: string; label: string; sensitive?: boolean }[] = [
   { key: "name", label: "Name" },
   { key: "address", label: "Address" },
@@ -1198,7 +1206,7 @@ const displayField = (key: string, value: any, sensitive?: boolean): string => {
   return sensitive ? maskValue(s) : s;
 };
 
-// ---- loan terms: start date, EMI start date, tenure ----------------------
+// ---- loan terms: start date, EMI start date, tenure, interest rate -------
 // The end date is not stored: it is the last EMI, EMI start + (tenure - 1)
 // months, so the UI edits it through the tenure.
 
@@ -1206,24 +1214,30 @@ interface TermPlan {
   startYmd: string;
   emiYmd: string;
   tenure: number;
-  rebuild: boolean; // EMI start or tenure changed: the schedule is regenerated
+  annualInterest: number;
+  rebuild: boolean; // EMI start, tenure or interest rate changed: the schedule is regenerated
   changes: string[];
 }
 
 const planTermChange = (loan: any, updates: Record<string, any>): { error?: string; plan?: TermPlan } => {
   const given = (k: string) => updates[k] !== undefined && updates[k] !== null && String(updates[k]).trim() !== "";
-  if (!given("startDate") && !given("emiDate") && !given("tenure")) return {};
+  if (!given("startDate") && !given("emiDate") && !given("tenure") && !given("annualInterest")) return {};
 
   const oldStart = loan.startDate ? istYmd(new Date(loan.startDate)) : "";
   const oldEmi = loan.emiDate ? istYmd(new Date(loan.emiDate)) : "";
   const startYmd = given("startDate") ? String(updates.startDate).trim() : oldStart;
   const emiYmd = given("emiDate") ? String(updates.emiDate).trim() : oldEmi;
   const tenure = given("tenure") ? Number(String(updates.tenure).trim()) : Number(loan.tenure);
+  const oldRate = Number(loan.annualInterest);
+  const annualInterest = given("annualInterest") ? Number(String(updates.annualInterest).trim()) : oldRate;
 
   if (!isYmd(startYmd)) return { error: "Start date must be a valid date." };
   if (!isYmd(emiYmd)) return { error: "EMI start date must be a valid date." };
   if (!Number.isInteger(tenure) || tenure < 1 || tenure > 360) {
     return { error: "Tenure must be a whole number of months from 1 to 360." };
+  }
+  if (!Number.isFinite(annualInterest) || annualInterest <= 0 || annualInterest > 100) {
+    return { error: "Annual interest must be a number above 0 and up to 100." };
   }
   if (emiYmd < startYmd) return { error: "EMI start date can't be before the loan start date." };
 
@@ -1231,13 +1245,14 @@ const planTermChange = (loan: any, updates: Record<string, any>): { error?: stri
   if (startYmd !== oldStart) changes.push(`Start date: ${oldStart || "—"} → ${startYmd}`);
   if (emiYmd !== oldEmi) changes.push(`EMI start date: ${oldEmi || "—"} → ${emiYmd}`);
   if (tenure !== Number(loan.tenure)) changes.push(`Tenure: ${loan.tenure} → ${tenure} months`);
+  if (annualInterest !== oldRate) changes.push(`Annual interest: ${oldRate}% → ${annualInterest}%`);
   if (!changes.length) return {};
 
-  const rebuild = emiYmd !== oldEmi || tenure !== Number(loan.tenure);
+  const rebuild = emiYmd !== oldEmi || tenure !== Number(loan.tenure) || annualInterest !== oldRate;
   if (rebuild && loan.status === "foreclosed") {
-    return { error: "This case is foreclosed. Undo the foreclosure before changing its EMI dates or tenure." };
+    return { error: "This case is foreclosed. Undo the foreclosure before changing its EMI dates, tenure or interest rate." };
   }
-  return { plan: { startYmd, emiYmd, tenure, rebuild, changes } };
+  return { plan: { startYmd, emiYmd, tenure, annualInterest, rebuild, changes } };
 };
 
 /**
@@ -1335,7 +1350,7 @@ const updateLoanDetailsImpl = async (
     const requested = String(updates.caseNo).trim();
     if (requested !== oldCaseNo) {
       if (!CASE_NO_PATTERN.test(requested)) {
-        return { success: false, message: "Case No must be letters followed by digits, e.g. MG00517." };
+        return { success: false, message: "Case No must be letters followed by digits, e.g. MG00517 or Chomu_Tranch_01." };
       }
       if (await Loan.exists({ caseNo: requested })) {
         return { success: false, message: `Case No ${requested} already exists.` };
@@ -1389,6 +1404,7 @@ const updateLoanDetailsImpl = async (
     loan.startDate = istDayStart(termPlan.startYmd);
     loan.emiDate = istDayStart(termPlan.emiYmd);
     loan.tenure = termPlan.tenure;
+    loan.annualInterest = termPlan.annualInterest;
     await loan.save();
     const summary = termPlan.rebuild ? await rebuildSchedule(loan) : "";
     await logCaseActivity(

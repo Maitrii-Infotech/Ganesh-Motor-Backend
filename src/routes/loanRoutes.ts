@@ -26,6 +26,7 @@ router.put("/loans/:caseNo", loanController.updateLoanDetails);
 router.get("/principal-due", loanController.getPrincipalDue);
 router.get("/loan-csv-download", loanController.downloadLoanCSV);
 router.get("/loans-master-export", loanController.downloadMasterExport);
+router.get("/loans/:caseNo/amort-export", loanController.downloadCaseAmortExport);
 router.post(
   "/upload-transactions",
   upload.single("file"),
