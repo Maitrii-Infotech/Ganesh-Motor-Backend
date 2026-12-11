@@ -456,6 +456,161 @@ const writeCaseSheet = (
   }
 };
 
+// Compact layout for the single-case amort download: a short customer + loan
+// summary, then the EMI schedule (no voucher id, no totals).
+const A_COLS = 7;
+const A_WIDTHS = [8, 16, 16, 16, 18, 16, 14];
+
+const amortSectionRow = (ws: ExcelJS.Worksheet, title: string) => {
+  const row = ws.addRow([title]);
+  ws.mergeCells(row.number, 1, row.number, A_COLS);
+  row.height = 20;
+  const cell = row.getCell(1);
+  cell.font = { bold: true, color: { argb: "FFFFFFFF" }, size: 11 };
+  cell.fill = solid(FILL.section);
+  cell.alignment = { vertical: "middle" };
+};
+
+// label A:B | value C:D | label E | value F:G
+const amortPairRow = (
+  ws: ExcelJS.Worksheet,
+  left: [string, DetailValue],
+  right?: [string, DetailValue]
+) => {
+  const row = ws.addRow([]);
+  const r = row.number;
+  const put = (
+    lc: number,
+    le: number,
+    vc: number,
+    ve: number,
+    [label, value]: [string, DetailValue]
+  ) => {
+    if (le > lc) ws.mergeCells(r, lc, r, le);
+    if (ve > vc) ws.mergeCells(r, vc, r, ve);
+    const l = row.getCell(lc);
+    l.value = label;
+    l.font = { bold: true, color: { argb: "FF374151" } };
+    l.fill = solid(FILL.label);
+    l.border = thin;
+    const v = row.getCell(vc);
+    v.value = value.v === undefined || value.v === "" ? null : value.v;
+    if (value.fmt) v.numFmt = value.fmt;
+    v.alignment = { horizontal: "left", vertical: "top", wrapText: true };
+    v.border = thin;
+    const len = typeof value.v === "string" ? value.v.length : 0;
+    const cap = ve > vc ? 40 : 22;
+    if (len > cap) row.height = Math.max(row.height ?? 15, Math.ceil(len / cap) * 15 + 3);
+    for (let c = lc; c <= ve; c++) row.getCell(c).border = thin;
+  };
+  put(1, 2, 3, 4, left);
+  if (right) put(5, 5, 6, 7, right);
+};
+
+const writeAmortOnlySheet = (ws: ExcelJS.Worksheet, loan: any, schedule: any[]) => {
+  A_WIDTHS.forEach((w, i) => (ws.getColumn(i + 1).width = w));
+  ws.pageSetup = {
+    orientation: "portrait",
+    fitToPage: true,
+    fitToWidth: 1,
+    fitToHeight: 0,
+    paperSize: 9,
+  };
+
+  const title = ws.addRow([`Amort Chart  —  ${text(loan.caseNo)}`]);
+  ws.mergeCells(title.number, 1, title.number, A_COLS);
+  title.height = 24;
+  title.getCell(1).font = { bold: true, size: 14, color: { argb: "FFFFFFFF" } };
+  title.getCell(1).fill = solid(FILL.title);
+  title.getCell(1).alignment = { vertical: "middle" };
+  ws.addRow([]);
+
+  const contact = Array.isArray(loan.contactNo)
+    ? loan.contactNo.filter((c: any) => c !== null && c !== undefined).join(", ")
+    : text(loan.contactNo);
+  const lastEmi = schedule.length ? schedule[schedule.length - 1].voucherDate : null;
+
+  amortSectionRow(ws, "CUSTOMER DETAILS");
+  amortPairRow(
+    ws,
+    ["Case No", { v: text(loan.caseNo) }],
+    ["Status", { v: loan.status === "foreclosed" ? "Foreclosed" : "Active" }]
+  );
+  amortPairRow(
+    ws,
+    ["Customer Name", { v: text(loan.name) }],
+    ["Contact", { v: contact }]
+  );
+  // Address: full width, wraps
+  {
+    const row = ws.addRow([]);
+    const r = row.number;
+    ws.mergeCells(r, 1, r, 2);
+    ws.mergeCells(r, 3, r, A_COLS);
+    const l = row.getCell(1);
+    l.value = "Address";
+    l.font = { bold: true, color: { argb: "FF374151" } };
+    l.fill = solid(FILL.label);
+    const v = row.getCell(3);
+    v.value = text(loan.address) || null;
+    v.alignment = { wrapText: true, vertical: "top", horizontal: "left" };
+    for (let c = 1; c <= A_COLS; c++) row.getCell(c).border = thin;
+    // ~75 chars fit per line across C:G; explicit newlines count too
+    const lines = text(loan.address)
+      .split(/\r?\n/)
+      .reduce((n, ln) => n + Math.max(1, Math.ceil(ln.length / 75)), 0);
+    row.height = Math.max(1, lines) * 15 + 3;
+  }
+  ws.addRow([]);
+
+  amortSectionRow(ws, "LOAN DETAILS");
+  amortPairRow(
+    ws,
+    ["Loan Amount", { v: num(loan.loanAmount), fmt: "#,##0" }],
+    ["Tenure", { v: loan.tenure ? `${loan.tenure} months` : "" }]
+  );
+  amortPairRow(
+    ws,
+    ["Annual Interest", { v: loan.annualInterest != null ? `${loan.annualInterest}%` : "" }],
+    ["Sanction Date", { v: toExcelDate(loan.startDate), fmt: DATE }]
+  );
+  amortPairRow(
+    ws,
+    ["EMI Start Date", { v: toExcelDate(loan.emiDate), fmt: DATE }],
+    ["EMI Last Date", { v: toExcelDate(lastEmi), fmt: DATE }]
+  );
+  ws.addRow([]);
+
+  amortSectionRow(ws, "AMORT CHART");
+  headerRow(ws, ["S.No", "Date", "EMI", "Interest", "Principal", "Outstanding", "Status"]);
+  if (schedule.length === 0) {
+    const r = ws.addRow(["No amortization schedule for this case"]);
+    ws.mergeCells(r.number, 1, r.number, A_COLS);
+    r.getCell(1).font = { italic: true, color: { argb: "FF6B7280" } };
+  }
+  schedule.forEach((s, idx) => {
+    const r = ws.addRow([
+      idx + 1,
+      toExcelDate(s.voucherDate),
+      num(s.emi),
+      num(s.interestAmt),
+      num(s.principalReduction),
+      num(s.principalDue),
+      text(s.status),
+    ]);
+    for (let c = 1; c <= A_COLS; c++) r.getCell(c).border = thin;
+    r.getCell(1).alignment = { horizontal: "center" };
+    r.getCell(2).numFmt = DATE;
+    r.getCell(2).alignment = { horizontal: "center" };
+    [3, 4, 5, 6].forEach((c) => (r.getCell(c).numFmt = MONEY));
+    const st = r.getCell(7);
+    st.alignment = { horizontal: "center" };
+    if (s.status === "Paid") st.fill = solid(FILL.green);
+    else if (s.status === "Due") st.fill = solid(FILL.red);
+    else if (s.status === "Pending") st.fill = solid(FILL.yellow);
+  });
+};
+
 const groupByCaseNo = <T extends { caseNo?: string }>(rows: T[]) => {
   const map = new Map<string, T[]>();
   for (const row of rows) {
@@ -518,7 +673,7 @@ export const generateCaseAmortExport = async (
   workbook.creator = "Ganesh Motor LMS";
   workbook.created = new Date();
   const ws = workbook.addWorksheet("Amort Chart");
-  writeCaseSheet(ws, loan, visibleSchedules(schedule as any[], loan), [], true);
+  writeAmortOnlySheet(ws, loan, visibleSchedules(schedule as any[], loan));
 
   const buffer = Buffer.from(await workbook.xlsx.writeBuffer());
   return { buffer, loan };
