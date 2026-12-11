@@ -1136,9 +1136,8 @@ const editTransactionImpl = async (
 };
 
 // Fields a user may edit on an existing case. Start date, EMI start date and
-// tenure and annual interest are handled separately (planTermChange /
-// rebuildSchedule) because they regenerate the EMI schedule. Loan amount is
-// not editable.
+// tenure, annual interest and loan amount are handled separately
+// (planTermChange / rebuildSchedule) because they regenerate the EMI schedule.
 const EDITABLE_FIELDS: { key: string; label: string; sensitive?: boolean }[] = [
   { key: "name", label: "Name" },
   { key: "address", label: "Address" },
@@ -1206,7 +1205,7 @@ const displayField = (key: string, value: any, sensitive?: boolean): string => {
   return sensitive ? maskValue(s) : s;
 };
 
-// ---- loan terms: start date, EMI start date, tenure, interest rate -------
+// ---- loan terms: dates, tenure, interest rate, loan amount ---------------
 // The end date is not stored: it is the last EMI, EMI start + (tenure - 1)
 // months, so the UI edits it through the tenure.
 
@@ -1215,13 +1214,14 @@ interface TermPlan {
   emiYmd: string;
   tenure: number;
   annualInterest: number;
+  loanAmount: number;
   rebuild: boolean; // EMI start, tenure or interest rate changed: the schedule is regenerated
   changes: string[];
 }
 
 const planTermChange = (loan: any, updates: Record<string, any>): { error?: string; plan?: TermPlan } => {
   const given = (k: string) => updates[k] !== undefined && updates[k] !== null && String(updates[k]).trim() !== "";
-  if (!given("startDate") && !given("emiDate") && !given("tenure") && !given("annualInterest")) return {};
+  if (!given("startDate") && !given("emiDate") && !given("tenure") && !given("annualInterest") && !given("loanAmount")) return {};
 
   const oldStart = loan.startDate ? istYmd(new Date(loan.startDate)) : "";
   const oldEmi = loan.emiDate ? istYmd(new Date(loan.emiDate)) : "";
@@ -1229,6 +1229,8 @@ const planTermChange = (loan: any, updates: Record<string, any>): { error?: stri
   const emiYmd = given("emiDate") ? String(updates.emiDate).trim() : oldEmi;
   const tenure = given("tenure") ? Number(String(updates.tenure).trim()) : Number(loan.tenure);
   const oldRate = Number(loan.annualInterest);
+  const oldAmount = Number(loan.loanAmount);
+  const loanAmount = given("loanAmount") ? Number(String(updates.loanAmount).replace(/[,\s₹]/g, "")) : oldAmount;
   const annualInterest = given("annualInterest") ? Number(String(updates.annualInterest).trim()) : oldRate;
 
   if (!isYmd(startYmd)) return { error: "Start date must be a valid date." };
@@ -1239,6 +1241,9 @@ const planTermChange = (loan: any, updates: Record<string, any>): { error?: stri
   if (!Number.isFinite(annualInterest) || annualInterest <= 0 || annualInterest > 100) {
     return { error: "Annual interest must be a number above 0 and up to 100." };
   }
+  if (!Number.isInteger(loanAmount) || loanAmount < 1 || loanAmount > 100000000) {
+    return { error: "Loan amount must be a whole number of rupees above 0." };
+  }
   if (emiYmd < startYmd) return { error: "EMI start date can't be before the loan start date." };
 
   const changes: string[] = [];
@@ -1246,13 +1251,15 @@ const planTermChange = (loan: any, updates: Record<string, any>): { error?: stri
   if (emiYmd !== oldEmi) changes.push(`EMI start date: ${oldEmi || "—"} → ${emiYmd}`);
   if (tenure !== Number(loan.tenure)) changes.push(`Tenure: ${loan.tenure} → ${tenure} months`);
   if (annualInterest !== oldRate) changes.push(`Annual interest: ${oldRate}% → ${annualInterest}%`);
+  if (loanAmount !== oldAmount) changes.push(`Loan amount: ₹${oldAmount} → ₹${loanAmount}`);
   if (!changes.length) return {};
 
-  const rebuild = emiYmd !== oldEmi || tenure !== Number(loan.tenure) || annualInterest !== oldRate;
+  const rebuild =
+    emiYmd !== oldEmi || tenure !== Number(loan.tenure) || annualInterest !== oldRate || loanAmount !== oldAmount;
   if (rebuild && loan.status === "foreclosed") {
-    return { error: "This case is foreclosed. Undo the foreclosure before changing its EMI dates, tenure or interest rate." };
+    return { error: "This case is foreclosed. Undo the foreclosure before changing its EMI dates, tenure, interest rate or loan amount." };
   }
-  return { plan: { startYmd, emiYmd, tenure, annualInterest, rebuild, changes } };
+  return { plan: { startYmd, emiYmd, tenure, annualInterest, loanAmount, rebuild, changes } };
 };
 
 /**
@@ -1405,6 +1412,7 @@ const updateLoanDetailsImpl = async (
     loan.emiDate = istDayStart(termPlan.emiYmd);
     loan.tenure = termPlan.tenure;
     loan.annualInterest = termPlan.annualInterest;
+    loan.loanAmount = termPlan.loanAmount;
     await loan.save();
     const summary = termPlan.rebuild ? await rebuildSchedule(loan) : "";
     await logCaseActivity(
