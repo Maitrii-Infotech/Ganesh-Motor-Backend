@@ -1,5 +1,6 @@
 import { Loan } from "../models/loanModel";
 import { LoanSchedule } from "../models/LoanSchedule";
+import { logCaseActivities, type CaseActivityEntry } from "./caseActivity";
 
 // Per-loan figures derived from its installments, stored on the Loan so that
 // list screens are one indexed query instead of grouping every installment in
@@ -62,19 +63,23 @@ export const refreshLoanStats = async (caseNos?: string[]) => {
         },
       },
     ]),
-    Loan.find(match, { caseNo: 1, status: 1 }).lean(),
+    Loan.find(match, { caseNo: 1, status: 1, lifecycleStatus: 1 }).lean(),
   ]);
 
   const byCase = new Map(stats.map((s) => [s._id, s]));
   const now = new Date();
+  const moves: CaseActivityEntry[] = [];
   const ops = loans.map((loan) => {
     const s = byCase.get(loan.caseNo);
+    const lifecycleStatus = deriveLifecycle(loan.status, s?.statuses ?? []);
+    const move = lifecycleMove(loan.lifecycleStatus, lifecycleStatus, s?.dueCount ?? 0);
+    if (move) moves.push({ caseNo: loan.caseNo, ...move });
     return {
       updateOne: {
         filter: { _id: loan._id },
         update: {
           $set: {
-            lifecycleStatus: deriveLifecycle(loan.status, s?.statuses ?? []),
+            lifecycleStatus,
             emiAmount: s?.emiAmount ?? 0,
             dueCount: s?.dueCount ?? 0,
             dueAmount: s?.dueAmount ?? 0,
@@ -87,6 +92,32 @@ export const refreshLoanStats = async (caseNos?: string[]) => {
     };
   });
   if (ops.length) await Loan.bulkWrite(ops, { ordered: false });
+  await logCaseActivities(moves);
+};
+
+/**
+ * Timeline entry for a case moving between lists, or null. Foreclosure and
+ * its reversal log their own entries, and a case's first stats fill (no
+ * previous status) is not a move.
+ */
+export const lifecycleMove = (
+  from: string | null | undefined,
+  to: LifecycleStatus | null,
+  dueCount: number
+): { type: string; message: string } | null => {
+  if (!from || !to || from === to || from === "FORECLOSED" || to === "FORECLOSED") return null;
+  if (to === "CLOSED") return { type: "case_closed", message: "Case closed — all EMIs paid" };
+  const emis = `${dueCount} EMI${dueCount === 1 ? "" : "s"}`;
+  if (from === "CLOSED") {
+    return { type: "case_reopened", message: to === "ACTIVE" ? "Case reopened" : `Case reopened — ${emis} due again` };
+  }
+  if (to === "MATURED_OVERDUE") {
+    return {
+      type: "case_matured_overdue",
+      message: `Tenure ended with ${emis} still due`,
+    };
+  }
+  return { type: "case_reopened", message: "Case active again" };
 };
 
 // First read after a deploy: fill stats if any loan has never had them.

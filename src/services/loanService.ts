@@ -9,7 +9,7 @@ import CaseActivity from "../models/CaseActivity";
 import CaseRemark from "../models/CaseRemark";
 import { acquireJobLock, releaseJobLock } from "../models/JobLock";
 import { runInTransaction } from "../config/transaction";
-import { logCaseActivity } from "./caseActivity";
+import { emiLabel, logCaseActivities, logCaseActivity } from "./caseActivity";
 import { applyEmi, countSettleable, endOfToday, rollbackEmis, sweepLedger } from "./ledgerEngine";
 import { addIstMonths, isYmd, istDayEnd, istDayStart, istYmd } from "../lib/dates";
 import { ensureLoanStats, refreshLoanStats } from "./loanStats";
@@ -625,11 +625,27 @@ export const processDueInstallments = (): Promise<DueInstallmentsResult> => {
 const runDueInstallments = async (): Promise<DueInstallmentsResult> => {
   const today = endOfToday();
 
-  // Promote Pending -> Due for every installment whose date has arrived.
-  await LoanSchedule.updateMany(
+  // Promote Pending -> Due for every installment whose date has arrived, and
+  // note each on its case's timeline.
+  const fallingDue = await LoanSchedule.find(
     { status: "Pending", voucherDate: { $lte: today } },
-    { $set: { status: "Due" } }
-  );
+    { caseNo: 1, voucherId: 1, emi: 1, voucherDate: 1 }
+  ).lean();
+  if (fallingDue.length) {
+    const promoted = await LoanSchedule.updateMany(
+      { _id: { $in: fallingDue.map((s) => s._id) }, status: "Pending" },
+      { $set: { status: "Due" } }
+    );
+    if (promoted.modifiedCount) {
+      await logCaseActivities(
+        fallingDue.map((s) => ({
+          caseNo: s.caseNo as string,
+          type: "emi_due",
+          message: `${emiLabel(s)} of ₹${s.emi} fell due (${istYmd(s.voucherDate as Date)})`,
+        }))
+      );
+    }
+  }
 
   // Cheap pre-filter: only cases whose ledger balance could cover at least
   // their smallest Due EMI need a settlement transaction at all.

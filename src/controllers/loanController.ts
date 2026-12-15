@@ -22,6 +22,7 @@ import CaseActivity from "../models/CaseActivity";
 import { Readable } from "stream";
 import { isYmd, istDayStart, istYmd } from "../lib/dates";
 import * as nocService from "../services/nocService";
+import { logCaseActivity } from "../services/caseActivity";
 
 function bufferToStream(buffer: Buffer): Readable {
   return Readable.from(buffer);
@@ -968,6 +969,7 @@ export const downloadCaseAmortExport = async (req: Request, res: Response) => {
       "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
     );
     res.attachment(`${caseNo}_Amort_Chart.xlsx`);
+    await logCaseActivity(caseNo as string, "amort_exported", "Amort chart downloaded (Excel)");
     res.send(result.buffer);
   } catch (error: any) {
     logger.error({ err: error }, "Case amort export error");
