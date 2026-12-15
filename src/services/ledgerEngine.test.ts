@@ -59,17 +59,23 @@ test("revertEmi is the inverse of applyEmi when nothing was clamped", () => {
   assert.deepEqual(revertEmi(applyEmi(start, s), s), start);
 });
 
-test("selectRollback reverts newest EMIs fully covered by the amount", () => {
+test("selectRollback reverts newest EMIs until the ledger is not negative", () => {
   const paidNewestFirst = [emi(1000), emi(1000), emi(1000)];
   assert.deepEqual(selectRollback(0, paidNewestFirst), []);
-  assert.deepEqual(selectRollback(999, paidNewestFirst), []);
-  assert.deepEqual(selectRollback(1000, paidNewestFirst), [0]);
-  assert.deepEqual(selectRollback(2500, paidNewestFirst), [0, 1]);
-  assert.deepEqual(selectRollback(10000, paidNewestFirst), [0, 1, 2]);
+  assert.deepEqual(selectRollback(500, paidNewestFirst), []);
+  assert.deepEqual(selectRollback(-1, paidNewestFirst), [0]);
+  assert.deepEqual(selectRollback(-1000, paidNewestFirst), [0]);
+  assert.deepEqual(selectRollback(-1500, paidNewestFirst), [0, 1]);
+  assert.deepEqual(selectRollback(-10000, paidNewestFirst), [0, 1, 2]);
 });
 
-test("selectRollback ignores negative amounts (outgoing transfer legs)", () => {
-  assert.deepEqual(selectRollback(-1000, [emi(1000)]), []);
+test("deleting a top-up smaller than the EMI it completed reverts that EMI", () => {
+  // Ledger 3,784 + payment 946 paid a 4,730 EMI, leaving 0. Deleting the
+  // 946 payment takes the ledger to -946; the EMI must go back to Due.
+  const paid = [emi(4730, 400, 4330)];
+  let b = { ledgerBalance: -946, principalOutstands: 0, futureUnearnedInterest: 0 };
+  selectRollback(b.ledgerBalance, paid).forEach((i) => (b = revertEmi(b, paid[i])));
+  assert.deepEqual(b, { ledgerBalance: 3784, principalOutstands: 4330, futureUnearnedInterest: 400 });
 });
 
 test("settle then rollback of the same payment restores balances", () => {
@@ -83,6 +89,8 @@ test("settle then rollback of the same payment restores balances", () => {
 
   // Paid list is newest first for rollback.
   const paidNewestFirst = schedules.slice(0, n).reverse();
-  selectRollback(2400, paidNewestFirst).forEach((i) => (b = revertEmi(b, paidNewestFirst[i])));
-  assert.deepEqual(b, start);
+  b = { ...b, ledgerBalance: b.ledgerBalance - 2400 }; // payment deleted
+  selectRollback(b.ledgerBalance, paidNewestFirst).forEach((i) => (b = revertEmi(b, paidNewestFirst[i])));
+  // Back to the balances before the payment arrived.
+  assert.deepEqual(b, { ...start, ledgerBalance: start.ledgerBalance - 2400 });
 });

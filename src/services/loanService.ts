@@ -827,7 +827,7 @@ const deleteTransactionImpl = async (transactionId: string): Promise<{ success: 
   loan.transactions = loan.transactions?.filter(id => !id.equals(transaction._id as mongoose.Types.ObjectId)) || [];
 
   // Rollback EMIs
-  await rollbackEmis(loan, transaction.amount || 0);
+  await rollbackEmis(loan);
 
   // This transaction may be one half of an inter-case ledger transfer —
   // reverse the linked case's loan too (same amount/sign logic, mirrored),
@@ -844,7 +844,7 @@ const deleteTransactionImpl = async (transactionId: string): Promise<{ success: 
         linkedLoan.transactions = linkedLoan.transactions?.filter(
           (id) => !id.equals(linkedTxn._id as mongoose.Types.ObjectId)
         ) || [];
-        await rollbackEmis(linkedLoan, linkedTxn.amount || 0);
+        await rollbackEmis(linkedLoan);
         linkedCaseNoToResweep = linkedLoan.caseNo;
       }
       linkedCaseNoLogged = linkedTxn.caseNo;
@@ -1069,7 +1069,7 @@ const editTransactionImpl = async (
 
   // Full rollback of old transaction
   loan.ledgerBalance = (loan.ledgerBalance || 0) - (transaction.amount || 0);
-  await rollbackEmis(loan, transaction.amount || 0);
+  await rollbackEmis(loan);
 
   const before = {
     otherCharges: transaction.otherCharges ?? 0,
@@ -1098,7 +1098,7 @@ const editTransactionImpl = async (
   // another 500 out of the "out" leg's case.
   if (linkedTxn && linkedLoan) {
     linkedLoan.ledgerBalance = (linkedLoan.ledgerBalance || 0) - (linkedTxn.amount || 0);
-    await rollbackEmis(linkedLoan, linkedTxn.amount || 0);
+    await rollbackEmis(linkedLoan);
 
     linkedTxn.amount = -(transaction.amount || 0);
     await linkedTxn.save();

@@ -50,23 +50,24 @@ export const applyEmi = (b: LoanBalances, s: InstallmentAmounts): LoanBalances =
 });
 
 /**
- * Which paid installments (indexes into the newest-first list) to revert so
- * that `amount` is given back: each one reverted must be fully covered by
- * what is left of the amount.
+ * Which paid installments (indexes into the newest-first list) to revert
+ * after money was taken off the ledger (a payment deleted or reduced).
+ *
+ * A negative ledger means EMIs were paid with money that no longer exists,
+ * so the newest paid EMIs go back to Due until the ledger is no longer
+ * negative. This is driven by the shortfall, not the removed amount: a
+ * ₹946 payment that topped ₹3,784 up to pay a ₹4,730 EMI must revert that
+ * EMI when deleted, even though ₹946 is less than the EMI.
  */
 export const selectRollback = (
-  amount: number,
+  ledgerBalance: number,
   paidNewestFirst: InstallmentAmounts[]
 ): number[] => {
-  let remaining = amount;
+  let balance = ledgerBalance;
   const selected: number[] = [];
-  for (let i = 0; i < paidNewestFirst.length; i++) {
-    if (remaining <= 0) break;
-    const emi = paidNewestFirst[i].emi ?? 0;
-    if (remaining >= emi) {
-      selected.push(i);
-      remaining -= emi;
-    }
+  for (let i = 0; i < paidNewestFirst.length && balance < 0; i++) {
+    selected.push(i);
+    balance += paidNewestFirst[i].emi ?? 0;
   }
   return selected;
 };
@@ -133,16 +134,17 @@ export const sweepLedger = async (loan: any, source: string): Promise<number> =>
 };
 
 /**
- * Reverts paid installments (newest first) worth up to `amount` back to Due,
- * returning their EMIs to the ledger balance, and saves the loan. Call inside
- * runInTransaction.
+ * Call after taking money off `loan.ledgerBalance`: reverts the newest paid
+ * installments back to Due until the ledger is no longer negative, returning
+ * their EMIs to the ledger, and saves the loan. Call inside runInTransaction.
  */
-export const rollbackEmis = async (loan: any, amount: number): Promise<number> => {
-  const paid = await LoanSchedule.find({ caseNo: loan.caseNo, status: "Paid" }).sort({
-    voucherDate: -1,
-  });
+export const rollbackEmis = async (loan: any): Promise<number> => {
+  const paid =
+    (loan.ledgerBalance ?? 0) < 0
+      ? await LoanSchedule.find({ caseNo: loan.caseNo, status: "Paid" }).sort({ voucherDate: -1 })
+      : [];
 
-  const toRevert = selectRollback(amount, paid).map((i) => paid[i]);
+  const toRevert = selectRollback(loan.ledgerBalance ?? 0, paid).map((i) => paid[i]);
   const activity: CaseActivityEntry[] = [];
 
   for (const schedule of toRevert) {

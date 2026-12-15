@@ -17,7 +17,8 @@ type FieldSpec = { type: "text"; max?: number } | { type: "number"; min: number;
 const text = (max = 500): FieldSpec => ({ type: "text", max });
 
 // The shipped wording, taken from the office's current NOC (MFGM00445 .doc).
-// showDuplicate: print the duplicate mark on every download after the first.
+// showDuplicate is no longer used: every download after a case's first always
+// carries the duplicate mark. The key stays accepted so saved settings load.
 export const NOC_DEFAULTS: NocValues = {
   companyName: "Mentor Finmart Pvt Ltd (MAITRII)",
   companyAddress: "11/70, Madyam Marg,,Mansarover,Jaipur,Rajasthan,302020",
