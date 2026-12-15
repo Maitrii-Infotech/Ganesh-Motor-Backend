@@ -1302,9 +1302,18 @@ export const resetNocSettings = async (_req: Request, res: Response) => {
   }
 };
 
-export const getLoanNoc = async (req: Request, res: Response) => {
+// GET: preview only (issues nothing). POST .../noc/issue: records a download
+// and returns that copy, marked duplicate unless it is the first.
+export const getLoanNoc = (req: Request, res: Response) => sendNoc(req, res, nocService.buildNoc);
+export const issueLoanNoc = (req: Request, res: Response) => sendNoc(req, res, nocService.issueNoc);
+
+const sendNoc = async (
+  req: Request,
+  res: Response,
+  load: typeof nocService.buildNoc | typeof nocService.issueNoc
+) => {
   try {
-    const noc = await nocService.buildNoc(req.params.caseNo as string);
+    const noc = await load(req.params.caseNo as string);
     if (!noc) return sendErrorResponse(res, { message: "Loan not found" }, STATUS_CODES.NOT_FOUND);
     if ("notEligible" in noc) {
       return sendErrorResponse(

@@ -39,6 +39,10 @@ export interface ILoan extends Document {
   foreclosureDate?: Date;
   foreclosureAmount?: number;
   foreclosureCharges?: number;
+  // NOC downloads: the first is the original, every later one a duplicate.
+  nocIssueCount?: number;
+  nocFirstIssuedAt?: Date;
+  nocLastIssuedAt?: Date;
   foreclosureTransactionId?: mongoose.Types.ObjectId;
   preForeclosurePrincipalOutstands?: number;
   preForeclosureFutureUnearnedInterest?: number;
@@ -93,6 +97,9 @@ const loanSchema: Schema = new Schema({
   foreclosureDate: { type: Date },
   foreclosureAmount: { type: Number },
   foreclosureCharges: { type: Number, default: 0 },
+  nocIssueCount: { type: Number, default: 0 },
+  nocFirstIssuedAt: { type: Date },
+  nocLastIssuedAt: { type: Date },
   foreclosureTransactionId: { type: mongoose.Schema.Types.ObjectId, ref: "Transaction" },
   preForeclosurePrincipalOutstands: { type: Number },
   preForeclosureFutureUnearnedInterest: { type: Number },

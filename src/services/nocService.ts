@@ -2,6 +2,7 @@ import { Loan } from "../models/loanModel";
 import { NocSetting } from "../models/NocSetting";
 import { istDayStart, istYmd } from "../lib/dates";
 import { ensureLoanStats } from "./loanStats";
+import { logCaseActivity } from "./caseActivity";
 
 /** A NOC is issued only once the loan is over: fully paid or foreclosed. */
 export const isNocEligible = (loan: { status?: string; lifecycleStatus?: string | null }) =>
@@ -16,9 +17,10 @@ type FieldSpec = { type: "text"; max?: number } | { type: "number"; min: number;
 const text = (max = 500): FieldSpec => ({ type: "text", max });
 
 // The shipped wording, taken from the office's current NOC (MFGM00445 .doc).
+// showDuplicate: print the duplicate mark on every download after the first.
 export const NOC_DEFAULTS: NocValues = {
   companyName: "Mentor Finmart Pvt Ltd (MAITRII)",
-  companyAddress: "11/70, Madyam Marg, Mansarover, Jaipur, Rajasthan, 302020",
+  companyAddress: "11/70, Madyam Marg,,Mansarover,Jaipur,Rajasthan,302020",
   companyEmail: "mentor.finmart@gmail.com",
   showDuplicate: true,
   duplicateLabel: "Duplicate",
@@ -36,7 +38,7 @@ export const NOC_DEFAULTS: NocValues = {
   validityDays: 90,
   validityNote: "NOTE: THIS NOC IS VALID TILL {validTill}",
   closingText: "Yours Faithfully,",
-  // Sign-off block: company line, room to sign, then the signatory title.
+  // Sign-off: company line, room to sign, then the signatory title.
   signatoryText: "For {company}",
   signatoryTitle: "Authorised Signatory",
   form35Title: "FORM 35",
@@ -50,7 +52,7 @@ export const NOC_DEFAULTS: NocValues = {
   endorsementText:
     "Number ________ dated ________ office of the ________ the cancellation entry as requested above is recorded in this office record I Form 24 and registration certificate.",
   endorsementSign: "Sign of Registering Authority",
-  postalLine: "To {company} , Jaipur, Jaipur, Jaipur, Maitrii, Pin Code : 302020",
+  postalLine: "To {company} , Jaipur,Jaipur,Jaipur,Maitrii,Pin Code : 302020",
 };
 
 const SPEC: Record<string, FieldSpec> = {
@@ -138,18 +140,16 @@ export const resetNocSettings = async (): Promise<NocValues> => {
 const addDaysYmd = (ymd: string, days: number): string =>
   istYmd(new Date(istDayStart(ymd).getTime() + days * 24 * 60 * 60 * 1000));
 
-/** The case's details for the letter, plus the current settings and dates. */
-export const buildNoc = async (caseNo: string) => {
-  await ensureLoanStats();
-  const loan: any = await Loan.findOne({ caseNo }).lean();
-  if (!loan) return null;
-  if (!isNocEligible(loan)) return { notEligible: true as const };
+const nocPayload = async (loan: any, duplicate: boolean) => {
   const settings = await getNocSettings();
   const issueDate = istYmd(new Date());
   return {
     settings,
     issueDate,
     validTill: addDaysYmd(issueDate, Number(settings.validityDays) || 90),
+    // Whether this copy is a duplicate: true once a NOC was issued before.
+    duplicate,
+    issueCount: loan.nocIssueCount ?? 0,
     loan: {
       caseNo: loan.caseNo,
       name: loan.name ?? "",
@@ -161,4 +161,44 @@ export const buildNoc = async (caseNo: string) => {
       status: loan.status,
     },
   };
+};
+
+/**
+ * The case's details for the letter, plus the current settings and dates —
+ * for the preview: `duplicate` says what the next download will be. Reading
+ * it issues nothing.
+ */
+export const buildNoc = async (caseNo: string) => {
+  await ensureLoanStats();
+  const loan: any = await Loan.findOne({ caseNo }).lean();
+  if (!loan) return null;
+  if (!isNocEligible(loan)) return { notEligible: true as const };
+  return nocPayload(loan, (loan.nocIssueCount ?? 0) > 0);
+};
+
+/**
+ * Records one NOC download and returns the letter for that copy. The count
+ * goes up in a single atomic update, so of two simultaneous first downloads
+ * only one is the original; every later copy is a duplicate.
+ */
+export const issueNoc = async (caseNo: string) => {
+  await ensureLoanStats();
+  const current: any = await Loan.findOne({ caseNo }, { status: 1, lifecycleStatus: 1 }).lean();
+  if (!current) return null;
+  if (!isNocEligible(current)) return { notEligible: true as const };
+  const now = new Date();
+  const before: any = await Loan.findOneAndUpdate(
+    { caseNo },
+    { $inc: { nocIssueCount: 1 }, $set: { nocLastIssuedAt: now }, $min: { nocFirstIssuedAt: now } },
+    { new: false }
+  ).lean();
+  if (!before) return null;
+  const duplicate = (before.nocIssueCount ?? 0) > 0;
+  const copyNo = (before.nocIssueCount ?? 0) + 1;
+  await logCaseActivity(
+    caseNo,
+    "noc_issued",
+    duplicate ? `NOC downloaded — duplicate copy (#${copyNo})` : "NOC downloaded — original copy"
+  );
+  return nocPayload({ ...before, nocIssueCount: copyNo }, duplicate);
 };

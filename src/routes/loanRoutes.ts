@@ -28,6 +28,7 @@ router.get("/loan-csv-download", loanController.downloadLoanCSV);
 router.get("/loans-master-export", loanController.downloadMasterExport);
 router.get("/loans/:caseNo/amort-export", loanController.downloadCaseAmortExport);
 router.get("/loans/:caseNo/noc", loanController.getLoanNoc);
+router.post("/loans/:caseNo/noc/issue", loanController.issueLoanNoc);
 router.get("/noc-settings", loanController.getNocSettings);
 router.put("/noc-settings", loanController.updateNocSettings);
 router.delete("/noc-settings", loanController.resetNocSettings);
