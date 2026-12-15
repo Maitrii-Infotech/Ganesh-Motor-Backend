@@ -382,10 +382,10 @@ export const getLoanSchedule = async (req: Request, res: Response) => {
       );
     }
 
-    const schedule = loanService.visibleSchedules(
-      await LoanSchedule.find({ caseNo }).sort({ voucherDate: 1 }),
-      loan
-    );
+    // The amortization chart shows every row, including the ones a
+    // foreclosure closed out (status "Foreclosed"): the UI greys them out as
+    // inactive instead of hiding them.
+    const schedule = await LoanSchedule.find({ caseNo }).sort({ voucherDate: 1 });
     return sendSuccessResponse(
       res,
       { loan, schedule },

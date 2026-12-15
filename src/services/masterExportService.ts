@@ -3,7 +3,7 @@ import { Loan } from "../models/loanModel";
 import { LoanSchedule } from "../models/LoanSchedule";
 import Transaction from "../models/Transaction";
 import { parseDDMMYYYY } from "../helper";
-import { casePrefixQuery, visibleSchedules } from "./loanService";
+import { casePrefixQuery } from "./loanService";
 
 // ---------------------------------------------------------------------------
 // Installment chart ("ledger") — shared by the case page's Installment Chart
@@ -11,7 +11,10 @@ import { casePrefixQuery, visibleSchedules } from "./loanService";
 // ---------------------------------------------------------------------------
 
 export interface InstallmentLedgerRow {
-  type: "finance" | "installment" | "txn";
+  // "foreclosure": the payoff transaction a foreclosure logged. Always the
+  // last row, and not editable/deletable as a plain payment (undo the
+  // foreclosure instead).
+  type: "finance" | "installment" | "txn" | "foreclosure";
   instId?: any;
   txnId?: any;
   date: any;
@@ -21,7 +24,7 @@ export interface InstallmentLedgerRow {
   instDue: number;
   received: number;
   remarks?: string;
-  uiColor: "gray" | "green" | "yellow" | "blue";
+  uiColor: "gray" | "green" | "yellow" | "blue" | "red";
   balance: string;
 }
 
@@ -78,7 +81,28 @@ export const buildInstallmentLedger = (
     });
   });
 
+  const foreclosureTxnId =
+    loan.status === "foreclosed" && loan.foreclosureTransactionId
+      ? String(loan.foreclosureTransactionId)
+      : null;
+  let foreclosureRow: Omit<InstallmentLedgerRow, "balance"> | null = null;
+
   transactions.forEach((txn: any) => {
+    if (foreclosureTxnId && String(txn._id) === foreclosureTxnId) {
+      foreclosureRow = {
+        type: "foreclosure",
+        txnId: txn._id,
+        date: loan.foreclosureDate || txn.date,
+        narration: `Foreclosed (${txn.paymentMode || "Cash"})`,
+        status: "Foreclosed",
+        stockOS: "0.00",
+        instDue: 0,
+        remarks: txn.remarks,
+        received: Number(txn.amount ?? loan.foreclosureAmount ?? 0),
+        uiColor: "red",
+      };
+      return;
+    }
     merged.push({
       type: "txn",
       txnId: txn._id,
@@ -97,6 +121,8 @@ export const buildInstallmentLedger = (
   merged.sort(
     (a, b) => new Date(a.date).getTime() - new Date(b.date).getTime()
   );
+  // The foreclosure settles the case: it is always the final entry.
+  if (foreclosureRow) merged.push(foreclosureRow);
 
   let runningBalance = 0;
   const mergedList: InstallmentLedgerRow[] = merged.map((row) => {
@@ -188,6 +214,17 @@ const sheetNameFor = (caseNo: string, used: Set<string>): string => {
   }
   used.add(name.toLowerCase());
   return name;
+};
+
+// Amort rows a foreclosure closed out (status "Foreclosed") are listed like
+// on the case page: greyed and struck through, and left out of the totals.
+const isInactive = (s: any) => s.status === "Foreclosed";
+const styleInactiveRow = (r: ExcelJS.Row, cols: number) => {
+  for (let c = 1; c <= cols; c++) {
+    const cell = r.getCell(c);
+    cell.font = { color: { argb: "FF9CA3AF" }, strike: true };
+    cell.fill = solid(FILL.gray);
+  }
 };
 
 const sectionRow = (ws: ExcelJS.Worksheet, title: string) => {
@@ -292,9 +329,11 @@ const writeCaseSheet = (
   const paid = schedule.filter((s) => s.status === "Paid").length;
   const due = schedule.filter((s) => s.status === "Due").length;
   const pending = schedule.filter((s) => s.status === "Pending").length;
-  const totalEMI = schedule.reduce((s, x) => s + (x.emi || 0), 0);
-  const totalInterest = schedule.reduce((s, x) => s + (x.interestAmt || 0), 0);
-  const totalPrincipal = schedule.reduce(
+  const foreclosedCount = schedule.filter(isInactive).length;
+  const active = schedule.filter((s) => !isInactive(s));
+  const totalEMI = active.reduce((s, x) => s + (x.emi || 0), 0);
+  const totalInterest = active.reduce((s, x) => s + (x.interestAmt || 0), 0);
+  const totalPrincipal = active.reduce(
     (s, x) => s + (x.principalReduction || 0),
     0
   );
@@ -324,7 +363,9 @@ const writeCaseSheet = (
           ["Total Interest", { v: totalInterest, fmt: MONEY }],
           ["Total Principal", { v: totalPrincipal, fmt: MONEY }],
         ] as Detail[])),
-    ["EMIs Paid / Due / Pending", { v: `${paid} / ${due} / ${pending}` }],
+    foreclosedCount > 0
+      ? ["EMIs Paid / Due / Pending / Foreclosed", { v: `${paid} / ${due} / ${pending} / ${foreclosedCount}` }]
+      : ["EMIs Paid / Due / Pending", { v: `${paid} / ${due} / ${pending}` }],
     ["Chassis No", { v: text(loan.CHASSISNO) }],
     ["Engine No", { v: text(loan.ENGINENO) }],
     ["Vehicle Category", { v: text(loan.vehicleCategory) }],
@@ -380,7 +421,7 @@ const writeCaseSheet = (
       num(row.stockOS),
       row.instDue ? Math.abs(row.instDue) : null,
       row.received ? Math.abs(row.received) : null,
-      row.type === "installment" ? text(row.status) : "",
+      row.type === "installment" || row.type === "foreclosure" ? text(row.status) : "",
       Math.abs(balance),
       balance > 0 ? "Dr" : balance < 0 ? "Cr" : "",
       text(row.remarks),
@@ -443,6 +484,7 @@ const writeCaseSheet = (
     if (s.status === "Paid") statusCell.fill = solid(FILL.green);
     else if (s.status === "Due") statusCell.fill = solid(FILL.red);
     else if (s.status === "Pending") statusCell.fill = solid(FILL.yellow);
+    if (isInactive(s)) styleInactiveRow(r, 8);
   });
   if (schedule.length > 0 && !amortOnly) {
     const t = ws.addRow(["", "", "Total", totalEMI, totalInterest, totalPrincipal, null, ""]);
@@ -528,7 +570,9 @@ const writeAmortOnlySheet = (ws: ExcelJS.Worksheet, loan: any, schedule: any[]) 
   const contact = Array.isArray(loan.contactNo)
     ? loan.contactNo.filter((c: any) => c !== null && c !== undefined).join(", ")
     : text(loan.contactNo);
-  const lastEmi = schedule.length ? schedule[schedule.length - 1].voucherDate : null;
+  // Last EMI actually demanded: a foreclosure's closed-out rows don't count.
+  const activeRows = schedule.filter((s) => !isInactive(s));
+  const lastEmi = activeRows.length ? activeRows[activeRows.length - 1].voucherDate : null;
 
   amortSectionRow(ws, "CUSTOMER DETAILS");
   amortPairRow(
@@ -608,6 +652,7 @@ const writeAmortOnlySheet = (ws: ExcelJS.Worksheet, loan: any, schedule: any[]) 
     if (s.status === "Paid") st.fill = solid(FILL.green);
     else if (s.status === "Due") st.fill = solid(FILL.red);
     else if (s.status === "Pending") st.fill = solid(FILL.yellow);
+    if (isInactive(s)) styleInactiveRow(r, A_COLS);
   });
 };
 
@@ -651,7 +696,7 @@ export const generateMasterExport = async (
     writeCaseSheet(
       ws,
       loan,
-      visibleSchedules(scheduleByCase.get(loan.caseNo) ?? [], loan),
+      scheduleByCase.get(loan.caseNo) ?? [],
       txnsByCase.get(loan.caseNo) ?? []
     );
   }
@@ -673,7 +718,7 @@ export const generateCaseAmortExport = async (
   workbook.creator = "Ganesh Motor LMS";
   workbook.created = new Date();
   const ws = workbook.addWorksheet("Amort Chart");
-  writeAmortOnlySheet(ws, loan, visibleSchedules(schedule as any[], loan));
+  writeAmortOnlySheet(ws, loan, schedule as any[]);
 
   const buffer = Buffer.from(await workbook.xlsx.writeBuffer());
   return { buffer, loan };
