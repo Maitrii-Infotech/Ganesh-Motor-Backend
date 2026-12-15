@@ -13,11 +13,12 @@ import { toInstallmentDto, toLoanDetailDto, toLoanSummaryDto, toTransactionDto }
 
 const router = Router();
 
-const LIFECYCLE: Record<string, string> = {
-  pending: "ACTIVE",
-  expired: "MATURED_OVERDUE",
-  paid: "CLOSED",
-  foreclosed: "FORECLOSED",
+// "paid" is the Closed tab: fully paid cases and foreclosed cases together.
+const LIFECYCLE: Record<string, string[]> = {
+  pending: ["ACTIVE"],
+  expired: ["MATURED_OVERDUE"],
+  paid: ["CLOSED", "FORECLOSED"],
+  foreclosed: ["FORECLOSED"],
 };
 
 // API sort key -> stored field.
@@ -68,7 +69,7 @@ router.get("/loans", (req, res) =>
     const status = one(q.status) || "pending";
     if (status !== "all") {
       if (!LIFECYCLE[status]) throw new BadRequest(`status must be one of ${Object.keys(LIFECYCLE).join(", ")}, all`);
-      and.push({ lifecycleStatus: LIFECYCLE[status] });
+      and.push({ lifecycleStatus: { $in: LIFECYCLE[status] } });
     }
 
     if (one(q.dealer)) {

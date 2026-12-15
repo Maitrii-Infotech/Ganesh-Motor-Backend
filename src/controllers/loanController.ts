@@ -21,6 +21,7 @@ import CaseRemark from "../models/CaseRemark";
 import CaseActivity from "../models/CaseActivity";
 import { Readable } from "stream";
 import { isYmd, istDayStart, istYmd } from "../lib/dates";
+import * as nocService from "../services/nocService";
 
 function bufferToStream(buffer: Buffer): Readable {
   return Readable.from(buffer);
@@ -1264,5 +1265,57 @@ export const editTransaction = async (req: Request, res: Response) => {
       error.message || "Internal Server Error",
       500
     );
+  }
+};
+
+// ---- NOC letter + Form 35 -------------------------------------------------
+
+export const getNocSettings = async (_req: Request, res: Response) => {
+  try {
+    const values = await nocService.getNocSettings();
+    return sendSuccessResponse(res, { values, defaults: nocService.NOC_DEFAULTS }, "NOC settings fetched");
+  } catch (error: any) {
+    logger.error({ err: error }, "NOC settings fetch error");
+    return sendErrorResponse(res, { message: error.message || "Internal Server Error" }, STATUS_CODES.INTERNAL_SERVER_ERROR);
+  }
+};
+
+export const updateNocSettings = async (req: Request, res: Response) => {
+  try {
+    const { values, error } = nocService.validateNocSettings(req.body);
+    if (!values) return sendErrorResponse(res, { message: error as string }, STATUS_CODES.BAD_REQUEST);
+    const saved = await nocService.saveNocSettings(values, (req as any).user?.email);
+    return sendSuccessResponse(res, { values: saved }, "NOC settings saved");
+  } catch (error: any) {
+    logger.error({ err: error }, "NOC settings save error");
+    return sendErrorResponse(res, { message: error.message || "Internal Server Error" }, STATUS_CODES.INTERNAL_SERVER_ERROR);
+  }
+};
+
+export const resetNocSettings = async (_req: Request, res: Response) => {
+  try {
+    const values = await nocService.resetNocSettings();
+    return sendSuccessResponse(res, { values }, "NOC settings reset to defaults");
+  } catch (error: any) {
+    logger.error({ err: error }, "NOC settings reset error");
+    return sendErrorResponse(res, { message: error.message || "Internal Server Error" }, STATUS_CODES.INTERNAL_SERVER_ERROR);
+  }
+};
+
+export const getLoanNoc = async (req: Request, res: Response) => {
+  try {
+    const noc = await nocService.buildNoc(req.params.caseNo as string);
+    if (!noc) return sendErrorResponse(res, { message: "Loan not found" }, STATUS_CODES.NOT_FOUND);
+    if ("notEligible" in noc) {
+      return sendErrorResponse(
+        res,
+        { message: "NOC is available only for closed or foreclosed cases." },
+        STATUS_CODES.BAD_REQUEST
+      );
+    }
+    return sendSuccessResponse(res, noc, "NOC fetched");
+  } catch (error: any) {
+    logger.error({ err: error }, "NOC fetch error");
+    return sendErrorResponse(res, { message: error.message || "Internal Server Error" }, STATUS_CODES.INTERNAL_SERVER_ERROR);
   }
 };

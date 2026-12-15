@@ -1140,6 +1140,7 @@ const editTransactionImpl = async (
 // (planTermChange / rebuildSchedule) because they regenerate the EMI schedule.
 const EDITABLE_FIELDS: { key: string; label: string; sensitive?: boolean }[] = [
   { key: "name", label: "Name" },
+  { key: "fatherName", label: "Father/Husband Name" },
   { key: "address", label: "Address" },
   { key: "contactNo", label: "Contact No" },
   { key: "umrnNo", label: "UMRN" },

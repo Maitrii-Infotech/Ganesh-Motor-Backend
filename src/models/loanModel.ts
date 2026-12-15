@@ -3,6 +3,7 @@ import mongoose, { Document, Schema } from "mongoose";
 export interface ILoan extends Document {
   caseNo: string;
   name: string;
+  fatherName?: string;
   address: string;
   contactNo: number[];
   loanAmount: number;
@@ -54,6 +55,8 @@ export interface ILoan extends Document {
 const loanSchema: Schema = new Schema({
   caseNo: { type: String, required: true, unique: true },
   name: { type: String, required: true },
+  // Father/husband name for the "S/O" line on the NOC; optional.
+  fatherName: { type: String },
   address: { type: String, required: true },
   contactNo: [{ type: Number, required: true }],
   loanAmount: { type: Number, required: true },
