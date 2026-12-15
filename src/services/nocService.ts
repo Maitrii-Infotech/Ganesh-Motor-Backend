@@ -36,7 +36,9 @@ export const NOC_DEFAULTS: NocValues = {
   validityDays: 90,
   validityNote: "NOTE: THIS NOC IS VALID TILL {validTill}",
   closingText: "Yours Faithfully,",
-  signatoryText: "For {company} Authorised Signatory",
+  // Sign-off block: company line, room to sign, then the signatory title.
+  signatoryText: "For {company}",
+  signatoryTitle: "Authorised Signatory",
   form35Title: "FORM 35",
   form35Subtitle: "Notice for termination of agreement of Hire Purchase/ Lease/ Hypothecation",
   form35Body:
@@ -70,6 +72,7 @@ const SPEC: Record<string, FieldSpec> = {
   validityNote: text(300),
   closingText: text(100),
   signatoryText: text(200),
+  signatoryTitle: text(100),
   form35Title: text(100),
   form35Subtitle: text(300),
   form35Body: text(2000),
