@@ -148,7 +148,7 @@ const nocPayload = async (loan: any, duplicate: boolean) => {
     settings,
     issueDate,
     validTill: addDaysYmd(issueDate, Number(settings.validityDays) || 90),
-    // Whether this copy is a duplicate: true once a NOC was issued before.
+    // Which copy this is, as the user chose: duplicate copies carry the mark.
     duplicate,
     issueCount: loan.nocIssueCount ?? 0,
     loan: {
@@ -165,24 +165,23 @@ const nocPayload = async (loan: any, duplicate: boolean) => {
 };
 
 /**
- * The case's details for the letter, plus the current settings and dates —
- * for the preview: `duplicate` says what the next download will be. Reading
- * it issues nothing.
+ * The case's details for the letter, plus the current settings and dates,
+ * for the preview of the chosen copy. Reading it issues nothing.
  */
-export const buildNoc = async (caseNo: string) => {
+export const buildNoc = async (caseNo: string, duplicate = false) => {
   await ensureLoanStats();
   const loan: any = await Loan.findOne({ caseNo }).lean();
   if (!loan) return null;
   if (!isNocEligible(loan)) return { notEligible: true as const };
-  return nocPayload(loan, (loan.nocIssueCount ?? 0) > 0);
+  return nocPayload(loan, duplicate);
 };
 
 /**
- * Records one NOC download and returns the letter for that copy. The count
- * goes up in a single atomic update, so of two simultaneous first downloads
- * only one is the original; every later copy is a duplicate.
+ * Records one NOC download of the copy the user chose (original or
+ * duplicate) on the case timeline and in the case's download count, and
+ * returns the letter for that copy.
  */
-export const issueNoc = async (caseNo: string) => {
+export const issueNoc = async (caseNo: string, duplicate: boolean) => {
   await ensureLoanStats();
   const current: any = await Loan.findOne({ caseNo }, { status: 1, lifecycleStatus: 1 }).lean();
   if (!current) return null;
@@ -194,12 +193,11 @@ export const issueNoc = async (caseNo: string) => {
     { new: false }
   ).lean();
   if (!before) return null;
-  const duplicate = (before.nocIssueCount ?? 0) > 0;
   const copyNo = (before.nocIssueCount ?? 0) + 1;
   await logCaseActivity(
     caseNo,
     "noc_issued",
-    duplicate ? `NOC downloaded — duplicate copy (#${copyNo})` : "NOC downloaded — original copy"
+    `NOC downloaded — ${duplicate ? "duplicate" : "original"} copy (download #${copyNo})`
   );
   return nocPayload({ ...before, nocIssueCount: copyNo }, duplicate);
 };

@@ -1304,18 +1304,23 @@ export const resetNocSettings = async (_req: Request, res: Response) => {
   }
 };
 
-// GET: preview only (issues nothing). POST .../noc/issue: records a download
-// and returns that copy, marked duplicate unless it is the first.
-export const getLoanNoc = (req: Request, res: Response) => sendNoc(req, res, nocService.buildNoc);
-export const issueLoanNoc = (req: Request, res: Response) => sendNoc(req, res, nocService.issueNoc);
+// GET: preview only (issues nothing); ?copy=duplicate previews the duplicate.
+// POST .../noc/issue { copy: "original" | "duplicate" }: records a download
+// of the copy the user picked and returns it.
+const copyIsDuplicate = (copy: unknown) => copy === "duplicate";
+export const getLoanNoc = (req: Request, res: Response) =>
+  sendNoc(res, () => nocService.buildNoc(req.params.caseNo as string, copyIsDuplicate(req.query.copy)));
+export const issueLoanNoc = (req: Request, res: Response) => {
+  const copy = req.body?.copy;
+  if (copy !== "original" && copy !== "duplicate") {
+    return sendErrorResponse(res, { message: 'copy must be "original" or "duplicate".' }, STATUS_CODES.BAD_REQUEST);
+  }
+  return sendNoc(res, () => nocService.issueNoc(req.params.caseNo as string, copyIsDuplicate(copy)));
+};
 
-const sendNoc = async (
-  req: Request,
-  res: Response,
-  load: typeof nocService.buildNoc | typeof nocService.issueNoc
-) => {
+const sendNoc = async (res: Response, load: () => ReturnType<typeof nocService.buildNoc>) => {
   try {
-    const noc = await load(req.params.caseNo as string);
+    const noc = await load();
     if (!noc) return sendErrorResponse(res, { message: "Loan not found" }, STATUS_CODES.NOT_FOUND);
     if ("notEligible" in noc) {
       return sendErrorResponse(
