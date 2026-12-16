@@ -151,6 +151,8 @@ const nocPayload = async (loan: any, duplicate: boolean) => {
     // Which copy this is, as the user chose: duplicate copies carry the mark.
     duplicate,
     issueCount: loan.nocIssueCount ?? 0,
+    // Set once the original was downloaded: only duplicates are left.
+    originalIssuedAt: loan.nocOriginalIssuedAt ? istYmd(new Date(loan.nocOriginalIssuedAt)) : null,
     loan: {
       caseNo: loan.caseNo,
       name: loan.name ?? "",
@@ -177,22 +179,31 @@ export const buildNoc = async (caseNo: string, duplicate = false) => {
 };
 
 /**
- * Records one NOC download of the copy the user chose (original or
- * duplicate) on the case timeline and in the case's download count, and
- * returns the letter for that copy.
+ * Records one NOC download of the copy the user chose and returns the letter
+ * for that copy. The original can be downloaded once per case: the update
+ * that marks it only matches while no original is recorded, so of two
+ * simultaneous attempts only one gets it. After that only duplicates.
  */
 export const issueNoc = async (caseNo: string, duplicate: boolean) => {
   await ensureLoanStats();
-  const current: any = await Loan.findOne({ caseNo }, { status: 1, lifecycleStatus: 1 }).lean();
+  const current: any = await Loan.findOne({ caseNo }, { status: 1, lifecycleStatus: 1, nocOriginalIssuedAt: 1 }).lean();
   if (!current) return null;
   if (!isNocEligible(current)) return { notEligible: true as const };
   const now = new Date();
   const before: any = await Loan.findOneAndUpdate(
-    { caseNo },
-    { $inc: { nocIssueCount: 1 }, $set: { nocLastIssuedAt: now }, $min: { nocFirstIssuedAt: now } },
+    duplicate ? { caseNo } : { caseNo, nocOriginalIssuedAt: null },
+    {
+      $inc: { nocIssueCount: 1 },
+      $set: { nocLastIssuedAt: now, ...(duplicate ? {} : { nocOriginalIssuedAt: now }) },
+      $min: { nocFirstIssuedAt: now },
+    },
     { new: false }
   ).lean();
-  if (!before) return null;
+  if (!before) {
+    const taken: any = await Loan.findOne({ caseNo }, { nocOriginalIssuedAt: 1 }).lean();
+    return taken ? { originalTaken: true as const, originalIssuedAt: taken.nocOriginalIssuedAt as Date } : null;
+  }
+  if (!duplicate) before.nocOriginalIssuedAt = now;
   const copyNo = (before.nocIssueCount ?? 0) + 1;
   await logCaseActivity(
     caseNo,

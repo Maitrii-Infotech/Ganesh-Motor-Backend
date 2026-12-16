@@ -1318,10 +1318,21 @@ export const issueLoanNoc = (req: Request, res: Response) => {
   return sendNoc(res, () => nocService.issueNoc(req.params.caseNo as string, copyIsDuplicate(copy)));
 };
 
-const sendNoc = async (res: Response, load: () => ReturnType<typeof nocService.buildNoc>) => {
+const sendNoc = async (
+  res: Response,
+  load: () => ReturnType<typeof nocService.buildNoc> | ReturnType<typeof nocService.issueNoc>
+) => {
   try {
     const noc = await load();
     if (!noc) return sendErrorResponse(res, { message: "Loan not found" }, STATUS_CODES.NOT_FOUND);
+    if ("originalTaken" in noc) {
+      const on = noc.originalIssuedAt ? ` on ${istYmd(noc.originalIssuedAt)}` : "";
+      return sendErrorResponse(
+        res,
+        { message: `The original NOC was already downloaded${on}. Download the Duplicate instead.` },
+        STATUS_CODES.CONFLICT
+      );
+    }
     if ("notEligible" in noc) {
       return sendErrorResponse(
         res,
