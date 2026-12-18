@@ -4,11 +4,13 @@ import express from "express";
 import mongoose from "mongoose";
 import compression from "compression";
 import loanRoutes from "./routes/loanRoutes";
+import activityRoutes from "./routes/activityRoutes";
 import v1Routes from "./v1/routes";
 import userloginroutes from "./routes/userRoutes"
 import verifyRoutes from "./routes/verifyRoutes"
 import cors from "cors";
 import { requireAuth } from "./middlewares/requireAuth";
+import { bindRequestContext } from "./lib/requestContext";
 import { requestLogger } from "./middlewares/requestLogger";
 import { apiNotFound, errorHandler } from "./middlewares/errorHandler";
 const app = express();
@@ -59,6 +61,8 @@ app.get("/ready", async (_req, res) => {
 // Every /api route needs a login token except POST /api/auth/login.
 // Runs before the DB step so anonymous requests never reach the database.
 app.use("/api", requireAuth);
+// Remembers who is calling, so timeline entries record the user.
+app.use("/api", bindRequestContext);
 
 // Ensure DB connected before every API request
 app.use("/api", async (_req: any, res: any, next: any) => {
@@ -76,6 +80,7 @@ app.use("/api", async (_req: any, res: any, next: any) => {
 
 // Routes
 app.use("/api/v1", v1Routes);
+app.use("/api", activityRoutes);
 app.use("/api", loanRoutes);
 app.use("/api/auth", userloginroutes );
 app.use("/api/verify", verifyRoutes );

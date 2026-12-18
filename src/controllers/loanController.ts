@@ -22,7 +22,7 @@ import CaseActivity from "../models/CaseActivity";
 import { Readable } from "stream";
 import { isYmd, istDayStart, istYmd } from "../lib/dates";
 import * as nocService from "../services/nocService";
-import { logCaseActivity } from "../services/caseActivity";
+import { logCaseActivity, logSystemActivity } from "../services/caseActivity";
 
 function bufferToStream(buffer: Buffer): Readable {
   return Readable.from(buffer);
@@ -319,6 +319,10 @@ export const uploadLoansCSV = async (req: Request, res: Response) => {
       }
     }
 
+    await logSystemActivity(
+      "loans_imported",
+      `Loan file "${req.file.originalname}" imported — ${inserted.length} case(s) created, ${failed.length} row(s) failed`
+    );
     sendSuccessResponse(res, { inserted, failed }, "File processed successfully", 200);
   } catch (error: any) {
     sendErrorResponse(res, error.message || "Internal Server Error", 500);
@@ -363,6 +367,7 @@ export const uploadUmrnFile = async (req: Request, res: Response) => {
       return sendSuccessResponse(res, await loanService.previewUmrnFile(results), "File checked", 200);
     }
     const summary = await loanService.processUmrnFile(results);
+    await logSystemActivity("umrn_file_uploaded", `UMRN file "${req.file.originalname}" uploaded — ${results.length} row(s)`);
     sendSuccessResponse(res, summary, "File processed successfully", 200);
   } catch (error: any) {
     logger.error({ err: error }, "Upload file error");
@@ -490,6 +495,7 @@ export const downloadLedgerCSV = async (
 
     res.header("Content-Type", "text/csv");
     res.attachment("ledger_export.csv");
+    await logSystemActivity("export_downloaded", "Ledger CSV downloaded");
     res.send(csvData);
   } catch (error: any) {
     logger.error({ err: error }, "Ledger CSV Download Error");
@@ -578,6 +584,7 @@ export const downloadLoanCSV = async (
 
     res.header("Content-Type", "text/csv");
     res.attachment("loan_schedule_export.csv");
+    await logSystemActivity("export_downloaded", `Loan schedule CSV downloaded (${startDate} to ${endDate}${caseNo ? `, case ${caseNo}` : ""})`);
     res.send(csv);
   } catch (error: any) {
     logger.error({ err: error }, "CSV Download Error");
@@ -600,6 +607,7 @@ export const uploadTransactions = async (req: Request, res: Response) => {
     const data = XLSX.utils.sheet_to_json(workbook.Sheets[sheetName]);
 
     await loanService.processTransactionData(data);
+    await logSystemActivity("nach_file_uploaded", `NACH file "${req.file.originalname}" uploaded — ${data.length} row(s)`);
 
     sendSuccessResponse(
       res,
@@ -851,6 +859,10 @@ export const bulkLedgerUpload = async (req: Request, res: Response) => {
       );
     }
 
+    await logSystemActivity(
+      "bulk_ledger_uploaded",
+      `Bulk receipt file "${req.file?.originalname ?? ""}" uploaded — ${successCount} case(s) updated, ${failureCount} failed`
+    );
     return sendSuccessResponse(
       res,
       { totalRows: results.length, successCount, failureCount, failures },
@@ -949,6 +961,7 @@ export const downloadMasterExport = async (req: Request, res: Response) => {
       "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
     );
     res.attachment(`${prefix}_Master_Export_${stamp}.xlsx`);
+    await logSystemActivity("export_downloaded", `${prefix} master export downloaded (${caseCount} cases)`);
     res.send(buffer);
   } catch (error: any) {
     logger.error({ err: error }, "Master export error");
@@ -1016,9 +1029,7 @@ export const addCaseRemark = async (req: Request, res: Response) => {
     }
 
     const remark = await CaseRemark.create({ caseNo, text: text.trim() });
-    await CaseActivity.create({ caseNo, type: "remark_added", message: `Remark added: "${text.trim()}"` }).catch(
-      (err) => logger.error({ err: err }, "Failed to log case activity")
-    );
+    await logCaseActivity(caseNo as string, "remark_added", `Remark added: "${text.trim()}"`);
     return sendSuccessResponse(res, remark, "Remark added successfully", STATUS_CODES.CREATED);
   } catch (error: any) {
     logger.error({ err: error }, "Error adding case remark");
@@ -1033,11 +1044,7 @@ export const deleteCaseRemark = async (req: Request, res: Response) => {
     if (!remark) {
       return sendErrorResponse(res, { message: "Remark not found." }, 404);
     }
-    await CaseActivity.create({
-      caseNo: remark.caseNo,
-      type: "remark_deleted",
-      message: `Remark deleted: "${remark.text}"`,
-    }).catch((err) => logger.error({ err: err }, "Failed to log case activity"));
+    await logCaseActivity(remark.caseNo, "remark_deleted", `Remark deleted: "${remark.text}"`);
     return sendSuccessResponse(res, {}, "Remark deleted successfully");
   } catch (error: any) {
     logger.error({ err: error }, "Error deleting case remark");
@@ -1048,7 +1055,7 @@ export const deleteCaseRemark = async (req: Request, res: Response) => {
 export const getCaseActivity = async (req: Request, res: Response) => {
   try {
     const { caseNo } = req.params;
-    const activity = await CaseActivity.find({ caseNo }).sort({ createdAt: -1 });
+    const activity = await CaseActivity.find({ caseNo, deletedCaseId: { $exists: false } }).sort({ createdAt: -1 });
     return sendSuccessResponse(res, activity, "Case activity fetched successfully");
   } catch (error: any) {
     logger.error({ err: error }, "Error fetching case activity");
@@ -1287,6 +1294,7 @@ export const updateNocSettings = async (req: Request, res: Response) => {
     const { values, error } = nocService.validateNocSettings(req.body);
     if (!values) return sendErrorResponse(res, { message: error as string }, STATUS_CODES.BAD_REQUEST);
     const saved = await nocService.saveNocSettings(values, (req as any).user?.email);
+    await logSystemActivity("noc_settings_updated", `NOC format changed — ${Object.keys(values).join(", ")}`);
     return sendSuccessResponse(res, { values: saved }, "NOC settings saved");
   } catch (error: any) {
     logger.error({ err: error }, "NOC settings save error");
@@ -1297,6 +1305,7 @@ export const updateNocSettings = async (req: Request, res: Response) => {
 export const resetNocSettings = async (_req: Request, res: Response) => {
   try {
     const values = await nocService.resetNocSettings();
+    await logSystemActivity("noc_settings_reset", "NOC format reset to defaults");
     return sendSuccessResponse(res, { values }, "NOC settings reset to defaults");
   } catch (error: any) {
     logger.error({ err: error }, "NOC settings reset error");

@@ -3,6 +3,8 @@ import { Request, Response } from "express";
 import jwt from "jsonwebtoken";
 import { User } from "../models/userModel";
 import { getJwtSecret } from "../config/jwt";
+import { logSystemActivity } from "../services/caseActivity";
+import { runAsActor } from "../lib/requestContext";
 
 // There is deliberately no public sign-up endpoint: anyone who can create an
 // account can read every loan. Create users on the server with
@@ -35,6 +37,11 @@ export const loginUser = async (req: Request, res: Response) => {
       { userId: user._id, email: user.email },
       getJwtSecret(),
       { expiresIn: '7d' }
+    );
+
+    // Login is public, so there is no request actor yet: name the user here.
+    await runAsActor({ userId: String(user._id), email: user.email }, () =>
+      logSystemActivity("user_login", `${user.email} logged in`)
     );
 
     res.status(200).json({
@@ -135,6 +142,7 @@ export const changePassword = async (req: Request, res: Response) => {
     // The pre-save hook in userModel hashes the new password.
     user.password = newPassword;
     await user.save();
+    await logSystemActivity("password_changed", `${user.email} changed their password`);
 
     res.status(200).json({ message: "Password changed successfully" });
   } catch (error) {

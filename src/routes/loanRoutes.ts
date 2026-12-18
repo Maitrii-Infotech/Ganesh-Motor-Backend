@@ -1,16 +1,19 @@
 import express from "express";
 import * as loanController from "../controllers/loanController";
 import upload from "../middlewares/upload";
+import { bindRequestContext } from "../lib/requestContext";
 const router = express.Router();
 router.post("/loans", loanController.createLoan);
 router.post(
   "/loans/upload",
   upload.single("file"),
+  bindRequestContext,
   loanController.uploadLoansCSV
 );
 router.post(
   "/upload-umrn-file",
   upload.single("file"),
+  bindRequestContext,
   loanController.uploadUmrnFile
 );
 router.get("/loans-fetch", loanController.getAllLoans);
@@ -35,6 +38,7 @@ router.delete("/noc-settings", loanController.resetNocSettings);
 router.post(
   "/upload-transactions",
   upload.single("file"),
+  bindRequestContext,
   loanController.uploadTransactions
 );
 router.get("/transactions", loanController.getUploadedTransactions);
@@ -47,6 +51,7 @@ router.get("/case-activity/:caseNo", loanController.getCaseActivity);
 router.post(
   "/bulk-ledger-upload",
   upload.single("file"),
+  bindRequestContext,
   loanController.bulkLedgerUpload
 );
 router.get("/installments/:caseNo", loanController.getInstallmentsByCaseNo);
