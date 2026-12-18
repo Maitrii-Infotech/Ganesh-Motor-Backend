@@ -8,16 +8,18 @@ const router = express.Router();
 router.get("/activity", activityController.listActivity);
 router.get("/activity/filters", activityController.activityFilters);
 
-// Delete a whole case; needs the user's password. Limited so the password
-// can't be guessed through this endpoint.
-router.delete(
-  "/loans/:caseNo",
-  rateLimit({
-    windowMs: 15 * 60 * 1000,
-    max: 10,
-    message: "Too many delete attempts. Please try again in a few minutes.",
-  }),
-  activityController.deleteLoanCase
-);
+// Delete and restore need the user's password. One shared limit so the
+// password can't be guessed through these endpoints.
+const passwordLimit = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  message: "Too many password attempts. Please try again in a few minutes.",
+});
+
+router.delete("/loans/:caseNo", passwordLimit, activityController.deleteLoanCase);
+
+// Deleted cases (archived copies) and putting one back.
+router.get("/deleted-cases", activityController.getDeletedCases);
+router.post("/deleted-cases/:id/restore", passwordLimit, activityController.restoreDeletedCase);
 
 export default router;

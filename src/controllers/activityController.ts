@@ -4,7 +4,7 @@ import { User } from "../models/userModel";
 import CaseActivity from "../models/CaseActivity";
 import { sendErrorResponse, sendSuccessResponse, STATUS_CODES } from "../helper";
 import { escapeRegex } from "../services/loanService";
-import { CaseDeleteError, deleteCase } from "../services/caseDeletion";
+import { CaseDeleteError, deleteCase, listDeletedCases, restoreCase } from "../services/caseDeletion";
 import { istDayEnd, istDayStart, isYmd } from "../lib/dates";
 
 const one = (v: unknown) => (typeof v === "string" ? v.trim() : "");
@@ -76,6 +76,23 @@ export const activityFilters = async (_req: Request, res: Response) => {
 
 const MIN_REASON_LENGTH = 5;
 
+// Re-checks the logged-in user's own password before a destructive action.
+// Answers the request itself and returns null when the check fails.
+const checkPassword = async (req: Request, res: Response, password: string, notDone: string) => {
+  const userId = (req as any).user?.userId;
+  const user = userId ? await User.findById(userId) : null;
+  if (!user) {
+    sendErrorResponse(res, { message: "Please log in again." }, STATUS_CODES.UNAUTHORIZED);
+    return null;
+  }
+  if (!(await user.comparePassword(password))) {
+    // 403, not 401: the session is fine, and a 401 would log the user out.
+    sendErrorResponse(res, { message: `Incorrect password. ${notDone}` }, STATUS_CODES.FORBIDDEN);
+    return null;
+  }
+  return user;
+};
+
 // DELETE /api/loans/:caseNo  body { password, reason }
 // Deletes the whole case (loan, EMI schedule, payments, remarks) after the
 // logged-in user re-enters their own password. See services/caseDeletion.ts.
@@ -95,13 +112,8 @@ export const deleteLoanCase = async (req: Request, res: Response) => {
       );
     }
 
-    const userId = (req as any).user?.userId;
-    const user = userId ? await User.findById(userId) : null;
-    if (!user) return sendErrorResponse(res, { message: "Please log in again." }, STATUS_CODES.UNAUTHORIZED);
-    if (!(await user.comparePassword(password))) {
-      // 403, not 401: the session is fine, and a 401 would log the user out.
-      return sendErrorResponse(res, { message: "Incorrect password. The case was not deleted." }, STATUS_CODES.FORBIDDEN);
-    }
+    const user = await checkPassword(req, res, password, "The case was not deleted.");
+    if (!user) return;
 
     const result = await deleteCase(caseNo, why);
     logger.info({ caseNo, archiveId: result.archiveId, by: user.email }, "Case deleted");
@@ -111,6 +123,48 @@ export const deleteLoanCase = async (req: Request, res: Response) => {
       return sendErrorResponse(res, { message: error.message }, error.status);
     }
     logger.error({ err: error }, "Case delete error");
+    return sendErrorResponse(res, { message: error.message || "Internal Server Error" }, STATUS_CODES.INTERNAL_SERVER_ERROR);
+  }
+};
+
+// GET /api/deleted-cases?page=&limit=
+export const getDeletedCases = async (req: Request, res: Response) => {
+  try {
+    const page = Math.max(1, Math.floor(Number(req.query.page) || 1));
+    const limit = Math.min(200, Math.max(1, Math.floor(Number(req.query.limit) || 50)));
+    const { rows, total } = await listDeletedCases(page, limit);
+    res.json({ success: true, data: rows, meta: { page, limit, total } });
+  } catch (error: any) {
+    logger.error({ err: error }, "Deleted cases fetch error");
+    sendErrorResponse(res, { message: "Internal Server Error" }, STATUS_CODES.INTERNAL_SERVER_ERROR);
+  }
+};
+
+// POST /api/deleted-cases/:id/restore  body { password }
+export const restoreDeletedCase = async (req: Request, res: Response) => {
+  try {
+    const { password } = req.body ?? {};
+    if (typeof password !== "string" || !password) {
+      return sendErrorResponse(res, { message: "Enter your password to restore this case." }, STATUS_CODES.BAD_REQUEST);
+    }
+    const user = await checkPassword(req, res, password, "The case was not restored.");
+    if (!user) return;
+
+    const result = await restoreCase(String(req.params.id));
+    logger.info({ caseNo: result.caseNo, archiveId: req.params.id, by: user.email }, "Case restored");
+    return sendSuccessResponse(res, result, `Case ${result.caseNo} restored.`);
+  } catch (error: any) {
+    if (error instanceof CaseDeleteError) {
+      return sendErrorResponse(res, { message: error.message }, error.status);
+    }
+    if (error?.code === 11000) {
+      return sendErrorResponse(
+        res,
+        { message: "Some of this case's records exist again in the system, so it can't be restored as it was." },
+        STATUS_CODES.CONFLICT
+      );
+    }
+    logger.error({ err: error }, "Case restore error");
     return sendErrorResponse(res, { message: error.message || "Internal Server Error" }, STATUS_CODES.INTERNAL_SERVER_ERROR);
   }
 };
